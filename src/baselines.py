@@ -12,6 +12,7 @@ from src.data.dataset import (
     load_datasets,
     load_split_manifest,
 )
+from src.distillation.adaptive import AdaptiveClassWeights, ClassAdaptiveKDLoss
 from src.distillation.kd import PixelWiseKDLoss
 from src.distillation.sard import SARDLoss
 from src.data.processors import SegmentationImageProcessor
@@ -106,6 +107,7 @@ def build_baseline(
         "class_names": config.data.class_names,
         "ignore_index": config.loss.ignore_index,
         "trimap_kernel_size": config.metrics.trimap_kernel_size,
+        "class_weighting": build_class_weighting(config),
     }
     if config.distillation is not None and include_distillation:
         teacher = load_distillation_teacher(config)
@@ -119,6 +121,7 @@ def build_baseline(
                 ignore_index=config.loss.ignore_index,
                 student=model,
                 teacher=teacher,
+                class_weighting=module_args["class_weighting"],
             ),
             **module_args,
         )
@@ -137,6 +140,21 @@ def build_baseline(
     )
 
 
+def build_class_weighting(config: BaselineConfig) -> AdaptiveClassWeights | None:
+    """Create the validation-adaptive class weights a config asks for, if any."""
+    settings = config.class_weighting
+    if settings is None:
+        return None
+    return AdaptiveClassWeights(
+        config.num_classes,
+        gamma=settings.gamma,
+        momentum=settings.momentum,
+        min_weight=settings.min_weight,
+        max_weight=settings.max_weight,
+        task_loss=settings.task_loss,
+    )
+
+
 def build_distillation_loss(
     config: DistillationConfig,
     *,
@@ -144,7 +162,18 @@ def build_distillation_loss(
     ignore_index: int,
     student: SemanticSegmenter | None = None,
     teacher: SemanticSegmenter | None = None,
-) -> PixelWiseKDLoss | SARDLoss:
+    class_weighting: AdaptiveClassWeights | None = None,
+) -> PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss:
+    if config.method == "adaptive":
+        if class_weighting is None or class_weighting.num_classes != num_classes:
+            raise ValueError("adaptive KD needs class weights for the configured classes")
+        return ClassAdaptiveKDLoss(
+            class_weights=class_weighting,
+            weight=config.adaptive_weight,
+            temperature=config.adaptive_temperature,
+            spatial_stride=config.spatial_stride,
+            ignore_index=ignore_index,
+        )
     if config.method == "sard":
         if student is None or teacher is None:
             raise ValueError("SARD needs the student and teacher to size its projections")

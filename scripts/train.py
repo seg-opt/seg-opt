@@ -98,7 +98,10 @@ def _wandb_run_config(config: BaselineConfig, run_kind: str) -> dict:
     teacher = load_config(distillation.teacher.config_path).model.name if distillation else None
     return {
         "dataset": config.data.dataset,
-        "method": distillation.method if distillation else "supervised",
+        "method": (
+            distillation.method if distillation
+            else "adaptive_supervised" if getattr(config, "class_weighting", None) else "supervised"
+        ),
         "student": config.model.name,
         "teacher": teacher,
         "seed": config.training.seed,

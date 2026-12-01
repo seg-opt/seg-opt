@@ -1,0 +1,14 @@
+# @package _global_
+
+# Logit KD where each pixel is weighted by the validation-adaptive weight of
+# its ground-truth class. The weights come from the shared class_weighting
+# section; with class_weighting.task_loss=true they also scale CE + Dice.
+defaults:
+  - adaptive_supervised
+  - _self_
+
+distillation:
+  method: adaptive
+  spatial_stride: 8
+  adaptive_weight: 1.0
+  adaptive_temperature: 1.0

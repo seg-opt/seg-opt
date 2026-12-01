@@ -1,0 +1,12 @@
+# @package _global_
+
+# Supervised training with validation-adaptive class weights. After every
+# validation epoch, w_c ~ (1 - IoU_c) ** gamma, normalized to mean 1, clipped
+# to [min_weight, max_weight], and blended with the previous weights using
+# momentum. The weights scale the training CE + Dice loss. Use teacher=none.
+class_weighting:
+  gamma: 1.0
+  momentum: 0.5
+  min_weight: 0.5
+  max_weight: 3.0
+  task_loss: true

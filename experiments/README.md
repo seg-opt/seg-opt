@@ -53,9 +53,22 @@ exec scripts/submit \
 | Argument | Available presets |
 | --- | --- |
 | `dataset` | `lunar`, `ade20k`, `cityscapes`, `lusnar` |
-| `method` | `supervised`, `vanilla`, `sard` |
+| `method` | `supervised`, `adaptive_supervised`, `vanilla`, `adaptive`, `sard` |
 | `teacher` | `none` for supervised learning, or a preset in [`hydra/teacher/`](hydra/teacher/) |
 | `student` | A SegFormer, Fast-SCNN, ResNet U-Net, Mask2Former, or DINOv3 preset in [`hydra/student/`](hydra/student/) |
+
+`adaptive_supervised` and `adaptive` use per-class loss weights that follow
+validation IoU. After each validation epoch, a class weight becomes
+`(1 - IoU) ** class_weighting.gamma`, normalized to mean 1, clipped to
+`[class_weighting.min_weight, class_weighting.max_weight]` and blended with the
+previous weight using `class_weighting.momentum`. Poorly segmented classes,
+such as rocks or craters, therefore receive more weight.
+`adaptive_supervised` (with `teacher=none`) applies the weights to the training
+CE and Dice loss. `adaptive` is logit KD that also weights each pixel's KD term
+by its class; `class_weighting.task_loss=false` limits it to the KD term.
+Validation and test losses always use the base weights. The weights are logged
+as `train/class_weight_<class>`. See
+[`lusnar/adaptive_class_weighting/`](lusnar/adaptive_class_weighting/).
 
 Specify all four presets. Override config values with `section.key=value`,
 for example `training.seed=43`, `training.precision=fp32` or

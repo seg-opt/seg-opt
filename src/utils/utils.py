@@ -199,9 +199,9 @@ class TeacherConfig:
 
 @dataclass(frozen=True)
 class DistillationConfig:
-    """Validated settings shared by vanilla KD and SARD experiments."""
+    """Validated settings shared by vanilla KD, adaptive KD, and SARD experiments."""
 
-    method: Literal["vanilla", "sard"]
+    method: Literal["vanilla", "adaptive", "sard"]
     teacher: TeacherConfig
     spatial_stride: int = 8
     vanilla_weight: float = 1.0
@@ -215,10 +215,12 @@ class DistillationConfig:
     sard_noise_alpha: float = 0.5
     sard_projection_channels: int = 256
     sard_denoiser_hidden_channels: int = 128
+    adaptive_weight: float = 1.0
+    adaptive_temperature: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.method not in {"vanilla", "sard"}:
-            raise ValueError("distillation method must be 'vanilla' or 'sard'")
+        if self.method not in {"vanilla", "adaptive", "sard"}:
+            raise ValueError("distillation method must be 'vanilla', 'adaptive' or 'sard'")
         if self.spatial_stride <= 0:
             raise ValueError("distillation spatial_stride must be positive")
         if self.vanilla_weight < 0:
@@ -227,6 +229,10 @@ class DistillationConfig:
             raise ValueError("vanilla_temperature must be positive")
         if self.method == "vanilla" and self.vanilla_weight == 0:
             raise ValueError("vanilla distillation requires vanilla_weight > 0")
+        if self.adaptive_weight <= 0:
+            raise ValueError("adaptive_weight must be positive")
+        if self.adaptive_temperature <= 0:
+            raise ValueError("adaptive_temperature must be positive")
         if min(
             self.sard_feature_weight,
             self.sard_distribution_weight,
@@ -250,6 +256,27 @@ class DistillationConfig:
 
 
 @dataclass(frozen=True)
+class ClassWeightingConfig:
+    """Validation-adaptive per-class loss weights (see src/distillation/adaptive.py)."""
+
+    gamma: float = 1.0
+    momentum: float = 0.5
+    min_weight: float = 0.5
+    max_weight: float = 3.0
+    task_loss: bool = True
+
+    def __post_init__(self) -> None:
+        if self.gamma < 0:
+            raise ValueError("class_weighting.gamma must be non-negative")
+        if not 0 <= self.momentum < 1:
+            raise ValueError("class_weighting.momentum must be in [0, 1)")
+        if not 0 < self.min_weight <= 1 <= self.max_weight:
+            raise ValueError(
+                "class_weighting weights must satisfy 0 < min_weight <= 1 <= max_weight"
+            )
+
+
+@dataclass(frozen=True)
 class BaselineConfig:
     model: ModelConfig
     data: DataConfig
@@ -257,6 +284,22 @@ class BaselineConfig:
     loss: LossConfig = field(default_factory=LossConfig)
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
     distillation: DistillationConfig | None = None
+    class_weighting: ClassWeightingConfig | None = None
+
+    def __post_init__(self) -> None:
+        method = self.distillation.method if self.distillation else None
+        if method == "adaptive" and self.class_weighting is None:
+            raise ValueError("distillation method 'adaptive' requires a class_weighting section")
+        if self.class_weighting is not None:
+            if method not in (None, "adaptive"):
+                raise ValueError(
+                    "class_weighting is only supported for supervised training "
+                    "and the 'adaptive' distillation method"
+                )
+            if method is None and not self.class_weighting.task_loss:
+                raise ValueError(
+                    "supervised class_weighting requires task_loss: true"
+                )
 
     @property
     def num_classes(self) -> int:
@@ -289,14 +332,14 @@ def _load_distillation_config(value: Any) -> DistillationConfig | None:
         return None
     raw = _mapping(value, "distillation")
     # Older resolved configs serialized these inactive fields for vanilla and SARD.
-    if raw.get("method") in ("vanilla", "sard"):
+    if raw.get("method") in ("vanilla", "adaptive", "sard"):
         for key in (
             "body_weight", "edge_weight", "edge_alpha", "edge_kernel_size",
             "body_temperature", "edge_temperature", "prm", "pom",
         ):
             raw.pop(key, None)
     elif raw.get("method") == "bpkd":
-        raise ValueError("distillation method must be 'vanilla' or 'sard'")
+        raise ValueError("distillation method must be 'vanilla', 'adaptive' or 'sard'")
     _reject_unknown_fields(
         raw, {f.name for f in fields(DistillationConfig)}, "distillation"
     )
@@ -358,6 +401,13 @@ def load_config(path: str | Path) -> BaselineConfig:
     metrics_raw = _mapping(raw.get("metrics", {}), "metrics")
     _reject_unknown_fields(metrics_raw, {"trimap_kernel_size"}, "metrics")
     distillation = _load_distillation_config(raw.get("distillation"))
+    class_weighting = None
+    if raw.get("class_weighting") is not None:
+        weighting_raw = _mapping(raw["class_weighting"], "class_weighting")
+        _reject_unknown_fields(
+            weighting_raw, {f.name for f in fields(ClassWeightingConfig)}, "class_weighting"
+        )
+        class_weighting = ClassWeightingConfig(**weighting_raw)
     return BaselineConfig(
         model=ModelConfig(**model_raw),
         data=DataConfig(**data_raw),
@@ -365,6 +415,7 @@ def load_config(path: str | Path) -> BaselineConfig:
         training=TrainingConfig(**training_raw),
         metrics=MetricsConfig(**metrics_raw),
         distillation=distillation,
+        class_weighting=class_weighting,
     )
 
 
