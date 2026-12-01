@@ -1,6 +1,9 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -11,6 +14,11 @@ from src.data.dataset import (
     SplitManifest,
     load_datasets,
     load_split_manifest,
+)
+from src.distillation.adaptive import (
+    AdaptiveClassWeights,
+    ClassAdaptiveKDLoss,
+    class_weights_from_frequency,
 )
 from src.distillation.kd import PixelWiseKDLoss
 from src.distillation.sard import SARDLoss
@@ -107,6 +115,7 @@ def build_baseline(
         "class_names": config.data.class_names,
         "ignore_index": config.loss.ignore_index,
         "trimap_kernel_size": config.metrics.trimap_kernel_size,
+        "class_weighting": build_class_weighting(config, train_dataset),
     }
     if config.distillation is not None and include_distillation:
         teacher = load_distillation_teacher(config)
@@ -120,6 +129,7 @@ def build_baseline(
                 ignore_index=config.loss.ignore_index,
                 student=model,
                 teacher=teacher,
+                class_weighting=module_args["class_weighting"],
             ),
             **module_args,
         )
@@ -138,6 +148,92 @@ def build_baseline(
     )
 
 
+def teacher_validation_iou(config: BaselineConfig) -> torch.Tensor:
+    """Read the teacher's per-class validation IoU from its saved metrics.json.
+
+    The file sits next to the teacher's ``checkpoints/`` directory.  Its split
+    and class names must match the student's, so the gap is measured on the
+    same validation frames.
+    """
+    if config.distillation is None:
+        raise ValueError("teacher_gap needs a distillation teacher")
+    checkpoint = Path(config.distillation.teacher.checkpoint_path)
+    metrics_path = checkpoint.parent.parent / "metrics.json"
+    if not metrics_path.is_file():
+        raise FileNotFoundError(f"teacher metrics not found: {metrics_path}")
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    data = metrics.get("data") or {}
+    if tuple(data.get("class_names") or ()) != tuple(config.data.class_names):
+        raise ValueError("teacher metrics class names do not match the student")
+    student_split = load_split_manifest(config.data.split_manifest).sha256
+    if data.get("split_sha256") != student_split:
+        raise ValueError("teacher metrics were computed on a different split")
+    per_class = (metrics.get("validation") or {}).get("per_class") or {}
+    missing = [name for name in config.data.class_names if name not in per_class]
+    if missing:
+        raise ValueError(f"teacher metrics lack validation IoU for {missing}")
+    return torch.tensor([float(per_class[name]["iou"]) for name in config.data.class_names])
+
+
+def training_pixel_counts(
+    dataset: LunarDataset,
+    num_classes: int,
+    *,
+    ignore_index: int = 255,
+    workers: int = 8,
+) -> torch.Tensor:
+    """Count non-ignored ground-truth pixels per class over a dataset's raw labels."""
+
+    def count(pair) -> np.ndarray:
+        _, labels = dataset.decode_pair(pair)
+        labels = np.asarray(labels).ravel()
+        labels = labels[labels != ignore_index]
+        if labels.size and (labels.min() < 0 or labels.max() >= num_classes):
+            raise ValueError("labels contain a class outside the configured range")
+        return np.bincount(labels, minlength=num_classes)
+
+    total = np.zeros(num_classes, dtype=np.int64)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for counts in pool.map(count, dataset.pairs):
+            total += counts
+    return torch.from_numpy(total.astype(np.float64))
+
+
+def build_class_weighting(
+    config: BaselineConfig,
+    train_dataset: LunarDataset | None = None,
+) -> AdaptiveClassWeights | None:
+    """Create the per-class loss weights a config asks for, if any."""
+    settings = config.class_weighting
+    if settings is None:
+        return None
+    initial = None
+    if settings.mode == "fixed":
+        initial = settings.weights
+    elif settings.mode == "inverse_frequency":
+        if train_dataset is None:
+            raise ValueError("inverse_frequency weighting needs the training dataset")
+        counts = training_pixel_counts(
+            train_dataset,
+            config.num_classes,
+            ignore_index=config.loss.ignore_index,
+            workers=config.data.num_workers,
+        )
+        initial = class_weights_from_frequency(
+            counts, min_weight=settings.min_weight, max_weight=settings.max_weight,
+        )
+    return AdaptiveClassWeights(
+        config.num_classes,
+        min_weight=settings.min_weight,
+        max_weight=settings.max_weight,
+        task_loss=settings.task_loss,
+        teacher_gap=settings.teacher_gap,
+        teacher_iou=teacher_validation_iou(config) if settings.teacher_gap else None,
+        initial_weights=initial,
+        adaptive=settings.mode == "error",
+    )
+
+
 def build_distillation_loss(
     config: DistillationConfig,
     *,
@@ -145,7 +241,18 @@ def build_distillation_loss(
     ignore_index: int,
     student: SemanticSegmenter | None = None,
     teacher: SemanticSegmenter | None = None,
-) -> PixelWiseKDLoss | SARDLoss:
+    class_weighting: AdaptiveClassWeights | None = None,
+) -> PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss:
+    if config.method == "adaptive":
+        if class_weighting is None or class_weighting.num_classes != num_classes:
+            raise ValueError("adaptive KD needs class weights for the configured classes")
+        return ClassAdaptiveKDLoss(
+            class_weights=class_weighting,
+            weight=config.adaptive_weight,
+            temperature=config.adaptive_temperature,
+            spatial_stride=config.spatial_stride,
+            ignore_index=ignore_index,
+        )
     if config.method == "sard":
         if student is None or teacher is None:
             raise ValueError("SARD needs the student and teacher to size its projections")

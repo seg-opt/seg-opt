@@ -18,6 +18,7 @@ from torch.nn.modules.module import _IncompatibleKeys
 from src.data.dataset import _decode_lusnar_pair
 from src.data.processors import SegmentationImageProcessor
 from src.data.transforms import EvalSegmentationTransform
+from src.distillation.adaptive import AdaptiveClassWeights
 from src.distillation.kd import DistillationLossResult
 from src.distillation.sard import capture_features
 from src.train.metrics import SegmentationMetrics
@@ -116,6 +117,7 @@ class BaselineModule(L.LightningModule):
         ignore_index: int = 255,
         trimap_kernel_size: int | None = None,
         total_steps: int | None = None,
+        class_weighting: AdaptiveClassWeights | None = None,
     ) -> None:
         super().__init__()
         if not 0 <= warmup_fraction < 1:
@@ -136,11 +138,12 @@ class BaselineModule(L.LightningModule):
             trimap_kernel_size=trimap_kernel_size,
         )
         self._latest_metrics: dict[str, dict[str, Any]] = {}
+        self.class_weighting = class_weighting
         # A subclass (DistillationModule) may add nn.Module constructor
         # arguments.  Ignore their conventional names here too because this
         # call inspects the active subclass frame under Lightning.
         self.save_hyperparameters(
-            ignore=["model", "criterion", "teacher", "distillation_loss"]
+            ignore=["model", "criterion", "teacher", "distillation_loss", "class_weighting"]
         )
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
@@ -152,6 +155,33 @@ class BaselineModule(L.LightningModule):
         labels: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.model.loss_and_scores(images, labels, self.criterion)
+
+    def _training_loss_and_scores(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply adaptive class weights to the task loss for one training step.
+
+        The criterion buffer is replaced by a new tensor (not modified in place,
+        which would invalidate tensors saved for backward) and restored at once,
+        so validation, test, and saved checkpoints always use the base weights.
+        """
+        weighting = self.class_weighting
+        criterion_weights = getattr(self.criterion, "class_weights", None)
+        if (
+            weighting is None
+            or not weighting.task_loss
+            or not isinstance(criterion_weights, torch.Tensor)
+        ):
+            return self._loss_and_scores(images, labels)
+        self.criterion.class_weights = criterion_weights * weighting.weights.to(
+            criterion_weights
+        )
+        try:
+            return self._loss_and_scores(images, labels)
+        finally:
+            self.criterion.class_weights = criterion_weights
 
     def _log_loss(
         self,
@@ -178,7 +208,7 @@ class BaselineModule(L.LightningModule):
     ) -> torch.Tensor:
         images = batch["pixel_values"]
         labels = batch["labels"]
-        loss, scores = self._loss_and_scores(images, labels)
+        loss, scores = self._training_loss_and_scores(images, labels)
         self.metrics.update("train", scores.detach().argmax(dim=1), labels)
         self._log_loss(
             "train",
@@ -258,6 +288,23 @@ class BaselineModule(L.LightningModule):
 
     def on_validation_epoch_end(self) -> None:
         self._log_metrics("val")
+        if self.class_weighting is None or self.trainer.sanity_checking:
+            return
+        weights = self.class_weighting.update_from_confusion(
+            torch.tensor(self._latest_metrics["val"]["confusion_matrix"])
+        )
+        for name, value in zip(self.metrics.class_names, weights.tolist()):
+            self.log(f"train/class_weight_{name}", value, on_step=False, on_epoch=True)
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        # The weights are kept out of state_dict so deployment checkpoints stay
+        # model-only; store them beside it so a resumed run continues from them.
+        if self.class_weighting is not None:
+            checkpoint["adaptive_class_weights"] = self.class_weighting.state_dict()
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        if self.class_weighting is not None and "adaptive_class_weights" in checkpoint:
+            self.class_weighting.load_state_dict(checkpoint["adaptive_class_weights"])
 
     def on_test_epoch_start(self) -> None:
         self.metrics.reset("test")
@@ -325,6 +372,7 @@ class DistillationModule(BaselineModule):
         ignore_index: int = 255,
         trimap_kernel_size: int | None = None,
         total_steps: int | None = None,
+        class_weighting: AdaptiveClassWeights | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -337,13 +385,14 @@ class DistillationModule(BaselineModule):
             ignore_index=ignore_index,
             trimap_kernel_size=trimap_kernel_size,
             total_steps=total_steps,
+            class_weighting=class_weighting,
         )
         self.teacher = teacher
         self.distillation_loss = distillation_loss
         self.teacher.requires_grad_(False)
         self.teacher.eval()
         self.save_hyperparameters(
-            ignore=["model", "criterion", "teacher", "distillation_loss"]
+            ignore=["model", "criterion", "teacher", "distillation_loss", "class_weighting"]
         )
 
     @staticmethod
@@ -388,7 +437,7 @@ class DistillationModule(BaselineModule):
         if getattr(self.distillation_loss, "requires_features", False):
             task_loss, scores, result = self._feature_distillation(images, labels)
         else:
-            task_loss, scores = self._loss_and_scores(images, labels)
+            task_loss, scores = self._training_loss_and_scores(images, labels)
             # Lightning switches all child modules with the parent.  Reassert
             # this immediately before every teacher forward so the teacher
             # cannot ever update BatchNorm/dropout state during a student step.

@@ -289,6 +289,8 @@ def evaluate_checkpoint(
     distillation = _distillation_artifact(config)
     if distillation is not None:
         artifact["distillation"] = distillation
+    if config.class_weighting is not None:
+        artifact["class_weighting"] = asdict(config.class_weighting)
     if trainer.is_global_zero:
         write_json(output_dir / "metrics.json", artifact)
     return artifact

@@ -18,3 +18,10 @@
 
   Use a writable output path that contains the selected teacher checkpoint.
   See `experiments/README.md` for launcher options and named campaigns.
+- Always log experiments to W&B. Every full run must log online to the team
+  entity: export `WANDB_ENTITY=ogrodowskijedrzej-put` before submitting and
+  never pass `--disable-wandb` for a real experiment. Before reporting an
+  experiment as running, confirm its full job started and its log shows a
+  `wandb.ai/ogrodowskijedrzej-put` run URL. Follow
+  `.agents/skills/run-experiment-wandb/SKILL.md` for setup, submission and
+  troubleshooting.

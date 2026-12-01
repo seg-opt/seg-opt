@@ -53,9 +53,23 @@ exec scripts/submit \
 | Argument | Available presets |
 | --- | --- |
 | `dataset` | `lunar`, `ade20k`, `cityscapes`, `lusnar` |
-| `method` | `supervised`, `vanilla`, `sard` |
+| `method` | `supervised`, `adaptive_supervised`, `inverse_frequency`, `fixed_weights`, `vanilla`, `adaptive`, `sard` |
 | `teacher` | `none` for supervised learning, or a preset in [`hydra/teacher/`](hydra/teacher/) |
 | `student` | A SegFormer, Fast-SCNN, ResNet U-Net, Mask2Former, or DINOv3 preset in [`hydra/student/`](hydra/student/) |
+
+`adaptive_supervised` and `adaptive` use per-class loss weights that follow
+validation IoU. After each validation epoch, a class weight becomes
+`(1 - IoU) / mean(1 - IoU)`, clipped to
+`[class_weighting.min_weight, class_weighting.max_weight]` (default 0.5 to 3.0).
+For `adaptive`, `class_weighting.teacher_gap` (λ, 0 to 1) mixes in the
+teacher's per-class validation lead, read from the `metrics.json` next to the
+teacher checkpoint. `adaptive_supervised` (with `teacher=none`) applies the
+weights to the training CE and Dice loss. `adaptive` is logit KD that also
+weights each pixel's KD term by its class; `class_weighting.task_loss=false`
+limits it to the KD term. `inverse_frequency` and `fixed_weights` are
+supervised controls with constant weights. Validation and test losses always
+use the base weights. The weights are logged as `train/class_weight_<class>`.
+See [`lusnar/adaptive_class_weighting/`](lusnar/adaptive_class_weighting/).
 
 Specify all four presets. Override config values with `section.key=value`,
 for example `training.seed=43`, `training.precision=fp32` or
