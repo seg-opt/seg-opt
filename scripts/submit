@@ -128,8 +128,16 @@ if (( disabled )) && [[ $module == scripts.train ]]; then flags+=(--offline); fi
 # runs one Slurm task per GPU. Checkpoint evaluation always uses one GPU.
 devices=1
 if [[ $module == scripts.train ]]; then
-    devices=$(printf '%s' "$config" | python3 -c \
-        'import json, sys; print(json.load(sys.stdin)[0]["training"].get("devices", 1))')
+    devices=$(printf '%s' "$config" | python3 -c '
+import json, sys
+training = json.load(sys.stdin)[0]["training"]
+devices = training.get("devices", 1)
+print(devices)
+if isinstance(devices, int) and not isinstance(devices, bool):
+    effective = training["batch_size"] * training["accumulate_grad_batches"] * devices
+    if effective != 16:
+        sys.exit(f"batch_size x accumulate_grad_batches x devices must equal 16, got {effective}")
+') || exit 2
 fi
 if [[ ! $devices =~ ^[1-8]$ ]]; then
     printf 'training.devices must be an integer from 1 to 8, got %s\n' "$devices" >&2
