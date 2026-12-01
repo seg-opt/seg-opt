@@ -1,14 +1,20 @@
-"""Validation-adaptive per-class loss weights.
+"""Per-class loss weights for segmentation training and distillation.
 
-After every validation epoch each class weight is set to
+The default ``error`` mode recomputes the weights after every validation epoch:
 
-    w_c = clip((1 - IoU_c) / mean_k(1 - IoU_k), min_weight, max_weight)
+    w_c = clip((1 - lam) * e_c / mean(e) + lam * g_c / mean(g), min_weight, max_weight)
 
-so classes the model segments poorly (low IoU) get a larger weight in the next
-training epoch.  The same weights can scale the supervised task loss and, for
+where ``e_c = 1 - IoU_c`` is the student's validation error on class ``c`` and
+``g_c = max(0, teacher IoU_c - IoU_c)`` is the teacher's lead on it.  With
+``lam = 0`` (``teacher_gap``) only the student error counts.  The ``fixed``
+and ``inverse_frequency`` modes keep constant weights and serve as controls.
+
+The same weights can scale the supervised task loss and, for
 ``method=adaptive``, the pixel-wise KD term, where each pixel is weighted by
 its ground-truth class.
 """
+
+from collections.abc import Sequence
 
 import torch
 from torch import nn
@@ -22,37 +28,80 @@ from src.distillation.kd import (
     _validate_logits,
 )
 
+_EPS = 1e-3
+
+
+def _check_bounds(min_weight: float, max_weight: float) -> None:
+    if not 0 < min_weight <= 1 <= max_weight:
+        raise ValueError("weights must satisfy 0 < min_weight <= 1 <= max_weight")
+
+
+def iou_from_confusion(confusion: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-class IoU and a mask of classes present in a confusion matrix."""
+    if confusion.ndim != 2 or confusion.shape[0] != confusion.shape[1]:
+        raise ValueError("confusion must be a square [C, C] matrix")
+    confusion = confusion.detach().double().cpu()
+    intersection = confusion.diag()
+    union = confusion.sum(dim=0) + confusion.sum(dim=1) - intersection
+    present = union > 0
+    return intersection / union.clamp_min(1), present
+
 
 def class_weights_from_confusion(
     confusion: torch.Tensor,
     *,
     min_weight: float,
     max_weight: float,
+    teacher_iou: torch.Tensor | None = None,
+    teacher_gap: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return per-class weights and a mask of classes present in ``confusion``.
 
-    ``confusion`` is a target-by-prediction matrix.  A present class gets
-    ``(1 - IoU)`` divided by its mean over present classes, clipped to
-    ``[min_weight, max_weight]``.  Absent classes get weight 1 and are
-    reported through the mask so callers can keep their previous weight.
+    ``confusion`` is the student's target-by-prediction validation matrix.
+    Each present class mixes its normalized error ``e_c / mean(e)`` with its
+    normalized teacher gap ``g_c / mean(g)`` using ``teacher_gap`` as the
+    mixing weight, then the result is clipped to ``[min_weight, max_weight]``.
+    Absent classes get weight 1 and are reported through the mask so callers
+    can keep their previous weight.
     """
-    if confusion.ndim != 2 or confusion.shape[0] != confusion.shape[1]:
-        raise ValueError("confusion must be a square [C, C] matrix")
-    confusion = confusion.detach().double()
-    intersection = confusion.diag()
-    union = confusion.sum(dim=0) + confusion.sum(dim=1) - intersection
-    present = union > 0
-    weights = torch.ones_like(intersection)
+    if not 0 <= teacher_gap <= 1:
+        raise ValueError("teacher_gap must be in [0, 1]")
+    if teacher_gap and teacher_iou is None:
+        raise ValueError("teacher_gap > 0 needs the teacher's per-class IoU")
+    iou, present = iou_from_confusion(confusion)
+    weights = torch.ones_like(iou)
     if present.any():
-        iou = intersection[present] / union[present]
-        # The epsilon keeps the mean positive when every class is perfect.
-        error = (1.0 - iou).clamp_min(0.0) + 1e-3
-        weights[present] = (error / error.mean()).clamp(min_weight, max_weight)
+        # The epsilon keeps each mean positive when every class is perfect.
+        error = (1.0 - iou[present]).clamp_min(0.0) + _EPS
+        mixed = (1.0 - teacher_gap) * error / error.mean()
+        if teacher_gap:
+            teacher = teacher_iou.detach().double().cpu()[present]
+            gap = (teacher - iou[present]).clamp_min(0.0) + _EPS
+            mixed = mixed + teacher_gap * gap / gap.mean()
+        weights[present] = mixed.clamp(min_weight, max_weight)
     return weights.float(), present
 
 
+def class_weights_from_frequency(
+    pixel_counts: Sequence[float] | torch.Tensor,
+    *,
+    min_weight: float,
+    max_weight: float,
+) -> torch.Tensor:
+    """Inverse pixel frequency, normalized to mean 1 over present classes and clipped."""
+    counts = torch.as_tensor(pixel_counts, dtype=torch.float64)
+    if counts.ndim != 1 or (counts < 0).any():
+        raise ValueError("pixel_counts must be a 1-D sequence of non-negative counts")
+    present = counts > 0
+    weights = torch.ones_like(counts)
+    if present.any():
+        inverse = counts[present].sum() / counts[present]
+        weights[present] = (inverse / inverse.mean()).clamp(min_weight, max_weight)
+    return weights.float()
+
+
 class AdaptiveClassWeights:
-    """Per-class weights recomputed from each validation epoch's IoU.
+    """Per-class loss weights, recomputed from validation IoU or kept fixed.
 
     This is deliberately not an ``nn.Module``: the weights are training state,
     so they never enter a deployment ``state_dict``.  The Lightning module
@@ -66,27 +115,54 @@ class AdaptiveClassWeights:
         min_weight: float = 0.5,
         max_weight: float = 3.0,
         task_loss: bool = True,
+        teacher_gap: float = 0.0,
+        teacher_iou: Sequence[float] | torch.Tensor | None = None,
+        initial_weights: Sequence[float] | torch.Tensor | None = None,
+        adaptive: bool = True,
     ) -> None:
         if num_classes <= 0:
             raise ValueError("num_classes must be positive")
-        if not 0 < min_weight <= 1 <= max_weight:
-            raise ValueError("weights must satisfy 0 < min_weight <= 1 <= max_weight")
+        _check_bounds(min_weight, max_weight)
+        if not 0 <= teacher_gap <= 1:
+            raise ValueError("teacher_gap must be in [0, 1]")
+        if teacher_gap and teacher_iou is None:
+            raise ValueError("teacher_gap > 0 needs the teacher's per-class IoU")
         self.num_classes = num_classes
         self.min_weight = float(min_weight)
         self.max_weight = float(max_weight)
         self.task_loss = bool(task_loss)
-        self.weights = torch.ones(num_classes)
+        self.teacher_gap = float(teacher_gap)
+        self.teacher_iou = (
+            None if teacher_iou is None
+            else torch.as_tensor(teacher_iou, dtype=torch.float32).clone()
+        )
+        if self.teacher_iou is not None and self.teacher_iou.shape != (num_classes,):
+            raise ValueError("teacher_iou must have one value per class")
+        self.adaptive = bool(adaptive)
+        self.weights = (
+            torch.ones(num_classes) if initial_weights is None
+            else torch.as_tensor(initial_weights, dtype=torch.float32).clone()
+        )
+        if self.weights.shape != (num_classes,) or (self.weights <= 0).any():
+            raise ValueError("initial_weights must be one positive value per class")
         self.updates = 0
 
     @torch.no_grad()
     def update_from_confusion(self, confusion: torch.Tensor) -> torch.Tensor:
-        """Replace the weights with those derived from a validation confusion matrix."""
+        """Replace the weights with those derived from a validation confusion matrix.
+
+        Fixed weighting modes ignore the update and keep their weights.
+        """
         if confusion.shape != (self.num_classes, self.num_classes):
             raise ValueError("confusion matrix does not match the class count")
+        if not self.adaptive:
+            return self.weights.clone()
         target, present = class_weights_from_confusion(
-            confusion.cpu(),
+            confusion,
             min_weight=self.min_weight,
             max_weight=self.max_weight,
+            teacher_iou=self.teacher_iou,
+            teacher_gap=self.teacher_gap,
         )
         self.weights = torch.where(present, target, self.weights)
         self.updates += 1

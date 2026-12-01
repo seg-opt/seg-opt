@@ -4,6 +4,8 @@
 # validation epoch, w_c = clip((1 - IoU_c) / mean_k(1 - IoU_k), min_weight,
 # max_weight). The weights scale the training CE + Dice loss. Use teacher=none.
 class_weighting:
+  mode: error
+  teacher_gap: 0.0
   min_weight: 0.5
   max_weight: 3.0
   task_loss: true

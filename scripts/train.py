@@ -93,15 +93,29 @@ def _wandb_run_name(run_config: dict) -> str:
     return f"teacher-{teacher}-student-{student}-seed{seed}"
 
 
+def _method_name(config: BaselineConfig) -> str:
+    """Name the training method for W&B grouping, including class-weighting variants."""
+    distillation = config.distillation
+    weighting = getattr(config, "class_weighting", None)
+    if distillation is not None:
+        if distillation.method == "adaptive" and weighting is not None and weighting.teacher_gap:
+            return f"adaptive_gap{weighting.teacher_gap:g}"
+        return distillation.method
+    if weighting is None:
+        return "supervised"
+    return {
+        "error": "adaptive_supervised",
+        "fixed": "fixed_weights",
+        "inverse_frequency": "inverse_frequency",
+    }[weighting.mode]
+
+
 def _wandb_run_config(config: BaselineConfig, run_kind: str) -> dict:
     distillation = config.distillation
     teacher = load_config(distillation.teacher.config_path).model.name if distillation else None
     return {
         "dataset": config.data.dataset,
-        "method": (
-            distillation.method if distillation
-            else "adaptive_supervised" if getattr(config, "class_weighting", None) else "supervised"
-        ),
+        "method": _method_name(config),
         "student": config.model.name,
         "teacher": teacher,
         "seed": config.training.seed,

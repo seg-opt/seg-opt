@@ -1,0 +1,11 @@
+# @package _global_
+
+# Control: supervised training with constant class weights given on the
+# command line, e.g. class_weighting.weights=[0.5,1.55,2.12,1.14,0.5].
+# The weights never change during training. Use teacher=none.
+class_weighting:
+  mode: fixed
+  weights: ???
+  min_weight: 0.5
+  max_weight: 3.0
+  task_loss: true

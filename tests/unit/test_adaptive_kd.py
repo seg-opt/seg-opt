@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -279,3 +280,123 @@ def test_lusnar_segformer_b4_teacher_preset(tmp_path):
     assert Path(teacher.checkpoint_path).parts[-7:] == (
         "results", "lusnar", "teachers", "segformer_b4", "seed42", "checkpoints", "best.ckpt",
     )
+
+
+def test_teacher_gap_matches_formula_exactly():
+    from src.distillation.adaptive import iou_from_confusion
+
+    confusion = _confusion([(90, 10), (90, 10), (10, 90), (50, 50)])
+    iou = iou_from_confusion(confusion)[0].float()
+    teacher = iou + torch.tensor([0.0, 0.10, 0.05, 0.20])
+    error = 1 - iou + 1e-3
+    gap = (teacher - iou).clamp_min(0) + 1e-3
+    expected = 0.5 * error / error.mean() + 0.5 * gap / gap.mean()
+
+    weights, _ = class_weights_from_confusion(
+        confusion, min_weight=0.01, max_weight=100,
+        teacher_iou=teacher, teacher_gap=0.5,
+    )
+    torch.testing.assert_close(weights, expected.float(), rtol=1e-5, atol=1e-5)
+
+
+def test_teacher_gap_requires_teacher_iou():
+    with pytest.raises(ValueError, match="teacher"):
+        AdaptiveClassWeights(4, teacher_gap=0.5)
+
+
+def test_fixed_weights_never_update():
+    state = AdaptiveClassWeights(4, initial_weights=[0.5, 1.0, 2.0, 1.5], adaptive=False)
+    state.update_from_confusion(_confusion([(90, 10), (90, 10), (10, 90), (50, 50)]))
+    torch.testing.assert_close(state.weights, torch.tensor([0.5, 1.0, 2.0, 1.5]))
+    assert state.updates == 0
+
+
+def test_inverse_frequency_weights():
+    from src.distillation.adaptive import class_weights_from_frequency
+
+    weights = class_weights_from_frequency(
+        [700, 1, 30, 30, 230], min_weight=0.5, max_weight=3.0,
+    )
+    assert weights[1] == pytest.approx(3.0)
+    assert weights[0] == pytest.approx(0.5)
+    assert weights[2] == weights[3]
+    zero = class_weights_from_frequency([10, 0, 10], min_weight=0.1, max_weight=10)
+    assert zero[1] == 1.0
+
+
+def test_training_pixel_counts_ignore_void(tmp_path):
+    import numpy as np
+
+    from src.baselines import training_pixel_counts
+
+    labels = [np.array([[0, 1], [255, 1]]), np.array([[2, 2], [2, 0]])]
+    dataset = SimpleNamespace(
+        pairs=[0, 1], decode_pair=lambda index: (None, labels[index]),
+    )
+    counts = training_pixel_counts(dataset, 3, workers=2)
+    assert counts.tolist() == [2.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("method, extra, mode", [
+    ("inverse_frequency", [], "inverse_frequency"),
+    ("fixed_weights", ["class_weighting.weights=[0.5,1.55,2.12,1.14,0.5]"], "fixed"),
+])
+def test_control_presets(tmp_path, method, extra, mode):
+    config = load_hydra_config(
+        tmp_path, "dataset=lusnar", f"method={method}", "teacher=none",
+        "student=segformer_b0", *extra,
+    )
+    assert config.distillation is None
+    assert config.class_weighting.mode == mode
+    if mode == "fixed":
+        assert config.class_weighting.weights == (0.5, 1.55, 2.12, 1.14, 0.5)
+        weighting = build_class_weighting(config)
+        assert not weighting.adaptive
+        torch.testing.assert_close(weighting.weights, torch.tensor([0.5, 1.55, 2.12, 1.14, 0.5]))
+
+
+@pytest.mark.parametrize("overrides, message", [
+    (["method=adaptive_supervised", "teacher=none", "class_weighting.teacher_gap=0.5"],
+     "teacher"),
+    (["method=fixed_weights", "teacher=none", "class_weighting.weights=[1,1]"],
+     "one value per class"),
+    (["method=adaptive", "teacher=lusnar_segformer_b4", "class_weighting.teacher_gap=1.5"],
+     "teacher_gap"),
+])
+def test_invalid_weighting_variants_are_rejected(tmp_path, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        load_hydra_config(tmp_path, "dataset=lusnar", "student=segformer_b0", *overrides)
+
+
+def test_teacher_validation_iou_reads_metrics(tmp_path):
+    import json
+
+    from src.baselines import teacher_validation_iou
+    from src.data.dataset import load_split_manifest
+
+    config = load_hydra_config(
+        tmp_path, "dataset=lusnar", "method=adaptive",
+        "teacher=lusnar_segformer_b4", "student=segformer_b0",
+        "class_weighting.teacher_gap=0.5",
+    )
+    run = tmp_path / "teacher"
+    (run / "checkpoints").mkdir(parents=True)
+    names = config.data.class_names
+    metrics = {
+        "data": {
+            "class_names": list(names),
+            "split_sha256": load_split_manifest(config.data.split_manifest).sha256,
+        },
+        "validation": {"per_class": {n: {"iou": 0.5 + i / 10} for i, n in enumerate(names)}},
+    }
+    (run / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    teacher = replace(config.distillation.teacher, checkpoint_path=str(run / "checkpoints/best.ckpt"))
+    config = replace(config, distillation=replace(config.distillation, teacher=teacher))
+
+    torch.testing.assert_close(
+        teacher_validation_iou(config), torch.tensor([0.5, 0.6, 0.7, 0.8, 0.9]),
+    )
+    metrics["data"]["split_sha256"] = "other"
+    (run / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match="different split"):
+        teacher_validation_iou(config)

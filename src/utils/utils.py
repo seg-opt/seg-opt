@@ -257,17 +257,38 @@ class DistillationConfig:
 
 @dataclass(frozen=True)
 class ClassWeightingConfig:
-    """Validation-adaptive per-class loss weights (see src/distillation/adaptive.py)."""
+    """Per-class loss weights (see src/distillation/adaptive.py).
 
+    ``error`` recomputes the weights from validation IoU after every epoch and
+    may mix in the teacher's per-class lead with ``teacher_gap``.  ``fixed``
+    uses ``weights`` as given and ``inverse_frequency`` derives constant
+    weights from training-split pixel counts; both are controls.
+    """
+
+    mode: Literal["error", "fixed", "inverse_frequency"] = "error"
+    teacher_gap: float = 0.0
+    weights: tuple[float, ...] | None = None
     min_weight: float = 0.5
     max_weight: float = 3.0
     task_loss: bool = True
 
     def __post_init__(self) -> None:
+        if self.mode not in ("error", "fixed", "inverse_frequency"):
+            raise ValueError(
+                "class_weighting.mode must be 'error', 'fixed' or 'inverse_frequency'"
+            )
         if not 0 < self.min_weight <= 1 <= self.max_weight:
             raise ValueError(
                 "class_weighting weights must satisfy 0 < min_weight <= 1 <= max_weight"
             )
+        if not 0 <= self.teacher_gap <= 1:
+            raise ValueError("class_weighting.teacher_gap must be in [0, 1]")
+        if self.teacher_gap and self.mode != "error":
+            raise ValueError("class_weighting.teacher_gap needs mode 'error'")
+        if (self.mode == "fixed") != (self.weights is not None):
+            raise ValueError("class_weighting.weights is required for, and only for, mode 'fixed'")
+        if self.weights is not None and any(weight <= 0 for weight in self.weights):
+            raise ValueError("class_weighting.weights must be positive")
 
 
 @dataclass(frozen=True)
@@ -294,6 +315,15 @@ class BaselineConfig:
                 raise ValueError(
                     "supervised class_weighting requires task_loss: true"
                 )
+            if self.class_weighting.teacher_gap and method != "adaptive":
+                raise ValueError("class_weighting.teacher_gap needs a teacher (method 'adaptive')")
+            if self.class_weighting.mode != "error" and method is not None:
+                raise ValueError(
+                    "fixed and inverse_frequency class weighting are supervised controls"
+                )
+            weights = self.class_weighting.weights
+            if weights is not None and len(weights) != self.num_classes:
+                raise ValueError("class_weighting.weights needs one value per class")
 
     @property
     def num_classes(self) -> int:
@@ -401,6 +431,8 @@ def load_config(path: str | Path) -> BaselineConfig:
         _reject_unknown_fields(
             weighting_raw, {f.name for f in fields(ClassWeightingConfig)}, "class_weighting"
         )
+        if weighting_raw.get("weights") is not None:
+            weighting_raw["weights"] = tuple(float(w) for w in weighting_raw["weights"])
         class_weighting = ClassWeightingConfig(**weighting_raw)
     return BaselineConfig(
         model=ModelConfig(**model_raw),
