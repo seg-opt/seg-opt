@@ -23,7 +23,7 @@ checkpoint. See `src/distillation/adaptive.py`.
 | 2 | SegFormer-B4 | SegFormer-B1 | `adaptive`, λ = 0 | adaptive KD |
 | 3 | — | SegFormer-B0 | `adaptive_supervised` | weights without a teacher |
 | 4 | — | SegFormer-B1 | `adaptive_supervised` | weights without a teacher |
-| 5 | — | SegFormer-B4 | `adaptive_supervised` | weights without a teacher |
+| 5 | — | SegFormer-B4 | `adaptive_supervised`, 2 GPUs | weights without a teacher |
 | 6 | SegFormer-B4 | SegFormer-B0 | `adaptive`, λ = 0.5 | error and teacher gap mixed |
 | 7 | SegFormer-B4 | SegFormer-B0 | `adaptive`, λ = 1 | teacher gap only |
 | 8 | — | SegFormer-B0 | `inverse_frequency` | control: constant inverse pixel-frequency weights |
@@ -35,8 +35,11 @@ far exist only for seed 42: supervised and vanilla KD for SegFormer-B0 and B1
 
 All runs use the shared defaults: 80 epochs, 512 × 512, AdamW with learning
 rates 6e-4 (head) and 6e-5 (backbone), and the Moon_1–7 / Moon_8 / Moon_9
-scene split. SegFormer-B0/B1 use batch 8 × accumulation 2; SegFormer-B4 uses
-2 × 8, like its teacher run.
+scene split. SegFormer-B0/B1 use one GPU with batch 8 × accumulation 2.
+SegFormer-B4 (run 5) uses two GPUs with batch 8 each and no accumulation, still
+16 images per optimizer step: about 8 h instead of 25 h on one GPU at 2 × 8.
+Its BatchNorm statistics are synchronized across the two GPUs, so it is close
+to, but not bit-for-bit comparable with, the single-GPU 2 × 8 teacher run.
 
 Run 9's weights, `[0.5, 1.55, 2.12, 1.14, 0.5]` for regolith, crater, rock,
 mountain and sky, are the λ = 0 formula applied once to the SegFormer-B0

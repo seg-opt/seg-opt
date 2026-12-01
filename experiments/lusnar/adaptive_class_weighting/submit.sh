@@ -15,8 +15,9 @@ for file in checkpoints/best.ckpt metrics.json; do
 done
 
 read -r -a seeds <<< "${SEEDS:-42 43 44}"
-# SegFormer-B4 matches its supervised teacher run: batch 2 x accumulation 8.
-b4_batch=(training.batch_size=2 training.accumulate_grad_batches=8)
+# SegFormer-B4 trains on 2 GPUs with batch 8 each (2 x 8 x 1 = 16 images per
+# optimizer step), about 3x faster than one GPU at batch 2 x accumulation 8.
+b4_batch=(training.devices=2 training.batch_size=8 training.accumulate_grad_batches=1)
 # Run 9: Option C weights from the SegFormer-B0 baseline's validation IoU
 # (regolith, crater, rock, mountain, sky), kept fixed for the whole run.
 b0_fixed_weights="class_weighting.weights=[0.5,1.55,2.12,1.14,0.5]"
