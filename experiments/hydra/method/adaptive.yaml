@@ -1,0 +1,16 @@
+# @package _global_
+
+# Logit KD where each pixel is weighted by the validation-adaptive weight of
+# its ground-truth class. The weights come from the shared class_weighting
+# section; with class_weighting.task_loss=true they also scale CE + Dice.
+# class_weighting.teacher_gap (lambda, 0..1) mixes in the teacher's per-class
+# validation lead, read from the metrics.json next to the teacher checkpoint.
+defaults:
+  - adaptive_supervised
+  - _self_
+
+distillation:
+  method: adaptive
+  spatial_stride: 8
+  adaptive_weight: 1.0
+  adaptive_temperature: 1.0
