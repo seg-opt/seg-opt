@@ -135,7 +135,7 @@ def test_lunar_distillation_defaults(launcher, student):
         "epochs": 80, "batch_size": 8, "accumulate_grad_batches": 2,
         "learning_rate": 6.0e-4, "backbone_learning_rate": 6.0e-5,
         "weight_decay": 0.05, "warmup_fraction": 0.05, "precision": "bf16",
-        "logging_steps": 20, "seed": 42,
+        "logging_steps": 20, "seed": 42, "devices": 1,
     }
     kd = config.distillation
     assert kd.method == "vanilla"
