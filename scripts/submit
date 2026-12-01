@@ -59,7 +59,7 @@ run_config() {
     directory=$(mktemp -d "${TMPDIR:-/tmp}/seg-opt-config.XXXXXXXX")
     config_path="$directory/$label.yaml"
     python -m scripts.compose_experiment --unpack "$config_path" "$bundle"
-    python -m "$module" --config "$config_path" --devices 1 "$@"
+    python -m "$module" --config "$config_path" --devices __DEVICES__ "$@"
 }
 '
 
@@ -88,7 +88,8 @@ batch_command() {
 queue() {
     local name=$1 mem=$2 time=$3 dependency=$4
     local -a resources=(--parsable --export=ALL --account=pl1200-01 --partition=proxima --constraint=h100
-                        --gpus-per-node=1 --cpus-per-task=8 --chdir="$PWD")
+                        --gpus-per-node="$devices" --ntasks-per-node="$devices" --cpus-per-task=8
+                        --chdir="$PWD")
     if [[ -n $dependency ]]; then
         resources+=(--dependency="afterok:$dependency" --kill-on-invalid-dep=yes)
     fi
@@ -122,6 +123,27 @@ elif [[ -n $init_checkpoint ]]; then
     flags+=(--init-checkpoint "$init_checkpoint")
 fi
 if (( disabled )) && [[ $module == scripts.train ]]; then flags+=(--offline); fi
+
+# GPUs per job come from training.devices in the composed config; Lightning
+# runs one Slurm task per GPU. Checkpoint evaluation always uses one GPU.
+devices=1
+if [[ $module == scripts.train ]]; then
+    devices=$(printf '%s' "$config" | python3 -c '
+import json, sys
+training = json.load(sys.stdin)[0]["training"]
+devices = training.get("devices", 1)
+print(devices)
+if isinstance(devices, int) and not isinstance(devices, bool):
+    effective = training["batch_size"] * training["accumulate_grad_batches"] * devices
+    if effective != 16:
+        sys.exit(f"batch_size x accumulate_grad_batches x devices must equal 16, got {effective}")
+') || exit 2
+fi
+if [[ ! $devices =~ ^[1-8]$ ]]; then
+    printf 'training.devices must be an integer from 1 to 8, got %s\n' "$devices" >&2
+    exit 2
+fi
+job_commands=${job_commands//__DEVICES__/$devices}
 if (( disabled )); then
     smoke_mode=disabled
     train_mode=disabled
@@ -132,13 +154,13 @@ fi
 
 if [[ $stage != train ]]; then
     after=$(single_batch "$smoke_mode" "$container_run/smoke" "$module" "${flags[@]}" "${smoke_flags[@]}" |
-        queue smoke 64G 00:30:00 "$after")
+        queue smoke "$((64 * devices))G" 00:30:00 "$after")
     printf 'Smoke job: %s\n' "$after"
 fi
 printf 'Results: %s\n' "$run"
 if [[ $stage != smoke ]]; then
     if ! job=$(single_batch "$train_mode" "$container_run/train" "$module" "${flags[@]}" |
-        queue train 128G 3-00:00:00 "$after"); then
+        queue train "$((128 * devices))G" 3-00:00:00 "$after"); then
         if [[ $stage == both ]]; then
             printf 'Training submission failed. Smoke job %s was submitted.\n' "$after" >&2
         fi

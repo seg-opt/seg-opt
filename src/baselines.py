@@ -86,6 +86,7 @@ def build_baseline(
         batch_size=config.training.batch_size,
         num_workers=config.data.num_workers,
         seed=config.training.seed,
+        devices=config.training.devices,
     )
     model = load_model(
         config.model.name,

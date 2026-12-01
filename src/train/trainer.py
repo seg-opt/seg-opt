@@ -674,6 +674,11 @@ def create_trainer(
 ) -> L.Trainer:
     """``fast_dev_run`` is a checkpoint-preserving one-batch smoke mode rather
     than Lightning's built-in mode, which disables checkpoint callbacks.
+
+    With more than one device the run uses DDP with synchronized BatchNorm.
+    Lightning's automatic distributed sampler is disabled: the training loader
+    shards itself (see ``DistributedEpochSampler``) and every process
+    evaluates the full validation and test sets, so metrics stay exact.
     """
     output_dir = Path(output_dir)
     callbacks: list[Callback] = [
@@ -704,10 +709,14 @@ def create_trainer(
     if enable_nvtx_ranges:
         callbacks.append(NvtxRangesCallback())
 
+    distributed = isinstance(devices, int) and devices > 1
     return L.Trainer(
         default_root_dir=output_dir,
         accelerator="auto",
         devices=devices,
+        strategy="ddp" if distributed else "auto",
+        sync_batchnorm=distributed,
+        use_distributed_sampler=not distributed,
         max_epochs=1 if fast_dev_run else max_epochs,
         max_steps=max_steps if max_steps is not None else -1,
         precision=precision,

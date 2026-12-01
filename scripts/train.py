@@ -4,12 +4,14 @@ from pathlib import Path
 
 import lightning as L
 from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from lightning.pytorch.loggers import WandbLogger
 
 from scripts.evaluate import (
     PRECISION,
     evaluate_checkpoint,
     prepare_artifact_directory,
+    wait_for_artifact_directory,
 )
 from src.baselines import _teacher_model_state, build_baseline
 from src.models.dinov3_mask2former import DINOv3Mask2FormerSegmenter
@@ -24,7 +26,10 @@ def parse_args() -> argparse.Namespace:
         description="Train one canonical supervised segmentation baseline"
     )
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--devices", default="auto")
+    parser.add_argument(
+        "--devices",
+        help="number of GPUs; defaults to training.devices and must match it when given",
+    )
     parser.add_argument(
         "--fast-dev-run",
         action="store_true",
@@ -139,6 +144,22 @@ def _initialize_transfer_weights(
     model.load_state_dict(state, strict=True)
 
 
+def _resolve_devices(requested: str | None, configured: int) -> int:
+    """Use the configured GPU count; a command-line value must agree with it."""
+    if requested is None or requested == "auto":
+        return configured
+    try:
+        devices = int(requested)
+    except ValueError:
+        raise ValueError(f"--devices must be an integer, got {requested!r}") from None
+    if devices != configured:
+        raise ValueError(
+            f"--devices {devices} does not match training.devices={configured}; "
+            "set the GPU count in the config"
+        )
+    return devices
+
+
 def main() -> None:
     args = parse_args()
     if args.max_steps is not None and args.max_steps <= 0:
@@ -153,8 +174,17 @@ def main() -> None:
         config.model.name,
         config.training.output_dir,
     )
-    config = prepare_artifact_directory(config, output_dir)
-    log = configure_logging(output_dir, args.verbose)
+    devices = _resolve_devices(args.devices, config.training.devices)
+    # With several GPUs every process runs this script.  Only rank 0 creates
+    # the artifact directory; the others wait for it and log to their own file.
+    rank = rank_zero_only.rank
+    if rank == 0:
+        config = prepare_artifact_directory(config, output_dir)
+    else:
+        config = wait_for_artifact_directory(output_dir)
+    log = configure_logging(
+        output_dir, args.verbose, filename="train.log" if rank == 0 else f"train.rank{rank}.log",
+    )
     L.seed_everything(config.training.seed, workers=True)
 
     log.info("Loading canonical baseline %s", config.model.name)
@@ -180,7 +210,7 @@ def main() -> None:
         output_dir=output_dir,
         max_epochs=config.training.epochs,
         precision=PRECISION[config.training.precision],
-        devices=args.devices,
+        devices=devices,
         accumulate_grad_batches=config.training.accumulate_grad_batches,
         log_every_n_steps=config.training.logging_steps,
         max_steps=args.max_steps,
@@ -209,7 +239,7 @@ def main() -> None:
         components,
         checkpoint_path,
         output_dir,
-        devices=args.devices,
+        devices=devices,
         run_kind=run_kind,
         mask_variant=config.data.mask_variant,
         trainer=trainer,
