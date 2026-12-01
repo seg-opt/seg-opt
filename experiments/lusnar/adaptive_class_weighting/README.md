@@ -1,9 +1,8 @@
 # LuSNAR adaptive class weighting
 
 This campaign tests validation-adaptive per-class loss weights on LuSNAR. After
-every validation epoch, each class weight becomes `(1 - IoU) ** gamma`,
-normalized to mean 1, clipped to `[0.5, 3.0]` and blended 50/50 with the
-previous weight. Poorly segmented classes, mainly crater and rock, therefore
+every validation epoch, each class weight becomes `(1 - IoU) / mean(1 - IoU)`,
+clipped to `[0.5, 3.0]`. Poorly segmented classes, mainly crater and rock, therefore
 get more weight. See `src/distillation/adaptive.py`.
 
 | # | Teacher | Student | Method | Batch × accumulation |
@@ -45,7 +44,7 @@ OUTPUT_PATH="$HOME/pl1200-01/project_data/maksymilian-norkiewicz/seg-opt-runs/lu
 
 Each experiment gets a smoke job and a full job, as with `scripts/submit`.
 Set `SEEDS="42 43 44"` for more seeds. Extra arguments are passed to every
-submission, for example `class_weighting.gamma=2.0`.
+submission, for example `class_weighting.max_weight=2.0`.
 
 ## What to compare
 

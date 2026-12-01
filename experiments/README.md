@@ -59,9 +59,9 @@ exec scripts/submit \
 
 `adaptive_supervised` and `adaptive` use per-class loss weights that follow
 validation IoU. After each validation epoch, a class weight becomes
-`(1 - IoU) ** class_weighting.gamma`, normalized to mean 1, clipped to
-`[class_weighting.min_weight, class_weighting.max_weight]` and blended with the
-previous weight using `class_weighting.momentum`. Poorly segmented classes,
+`(1 - IoU) / mean(1 - IoU)`, clipped to
+`[class_weighting.min_weight, class_weighting.max_weight]` (default 0.5 to 3.0).
+Poorly segmented classes,
 such as rocks or craters, therefore receive more weight.
 `adaptive_supervised` (with `teacher=none`) applies the weights to the training
 CE and Dice loss. `adaptive` is logit KD that also weights each pixel's KD term

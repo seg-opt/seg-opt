@@ -259,17 +259,11 @@ class DistillationConfig:
 class ClassWeightingConfig:
     """Validation-adaptive per-class loss weights (see src/distillation/adaptive.py)."""
 
-    gamma: float = 1.0
-    momentum: float = 0.5
     min_weight: float = 0.5
     max_weight: float = 3.0
     task_loss: bool = True
 
     def __post_init__(self) -> None:
-        if self.gamma < 0:
-            raise ValueError("class_weighting.gamma must be non-negative")
-        if not 0 <= self.momentum < 1:
-            raise ValueError("class_weighting.momentum must be in [0, 1)")
         if not 0 < self.min_weight <= 1 <= self.max_weight:
             raise ValueError(
                 "class_weighting weights must satisfy 0 < min_weight <= 1 <= max_weight"

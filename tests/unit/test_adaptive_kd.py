@@ -29,13 +29,17 @@ def _confusion(rows):
     return confusion
 
 
-def test_low_iou_classes_get_larger_weights_with_mean_one():
+def test_weight_is_error_over_mean_error():
     confusion = _confusion([(90, 10), (90, 10), (10, 90), (50, 50)])
     weights, present = class_weights_from_confusion(
-        confusion, gamma=1.0, min_weight=0.01, max_weight=100.0,
+        confusion, min_weight=0.01, max_weight=100.0,
     )
+    intersection = confusion.diag()
+    union = confusion.sum(0) + confusion.sum(1) - intersection
+    error = 1 - intersection / union + 1e-3
 
     assert present.all()
+    torch.testing.assert_close(weights, error / error.mean())
     assert weights[2] > weights[3] > weights[0]
     assert weights.mean().item() == pytest.approx(1.0, abs=1e-5)
 
@@ -45,13 +49,13 @@ def test_weights_are_clipped_and_absent_classes_keep_previous_weight():
     confusion[3] = 0
     confusion[:, 3] = 0
     weights, present = class_weights_from_confusion(
-        confusion, gamma=1.0, min_weight=0.5, max_weight=2.0,
+        confusion, min_weight=0.5, max_weight=2.0,
     )
     assert present.tolist() == [True, True, True, False]
-    assert weights.min() >= 0.5 and weights.max() <= 2.0
     assert weights[2].item() == pytest.approx(2.0)
+    assert weights[0].item() == pytest.approx(0.5)
 
-    state = AdaptiveClassWeights(4, gamma=1.0, momentum=0.0, max_weight=2.0)
+    state = AdaptiveClassWeights(4, max_weight=2.0)
     state.weights[3] = 1.7
     updated = state.update_from_confusion(confusion)
     assert updated[3].item() == pytest.approx(1.7)
@@ -59,14 +63,12 @@ def test_weights_are_clipped_and_absent_classes_keep_previous_weight():
     assert state.updates == 1
 
 
-def test_momentum_blends_previous_and_new_weights():
-    state = AdaptiveClassWeights(4, momentum=0.5, min_weight=0.01, max_weight=100)
+def test_each_update_replaces_previous_weights():
+    state = AdaptiveClassWeights(4, min_weight=0.01, max_weight=100)
+    state.update_from_confusion(_confusion([(10, 90), (90, 10), (90, 10), (50, 50)]))
     confusion = _confusion([(90, 10), (90, 10), (10, 90), (50, 50)])
-    target, _ = class_weights_from_confusion(
-        confusion, gamma=1.0, min_weight=0.01, max_weight=100,
-    )
-    updated = state.update_from_confusion(confusion)
-    torch.testing.assert_close(updated, 0.5 * torch.ones(4) + 0.5 * target)
+    target, _ = class_weights_from_confusion(confusion, min_weight=0.01, max_weight=100)
+    torch.testing.assert_close(state.update_from_confusion(confusion), target)
 
 
 def test_state_round_trips_and_rejects_wrong_class_count():
@@ -231,10 +233,10 @@ def test_hydra_adaptive_kd_preset_builds_shared_weights(tmp_path):
     config = load_hydra_config(
         tmp_path, "dataset=lunar", "method=adaptive",
         "teacher=benchmark_segformer_b4", "student=fast_scnn",
-        "class_weighting.gamma=2.0",
+        "class_weighting.max_weight=2.0",
     )
     assert config.distillation.method == "adaptive"
-    assert config.class_weighting.gamma == 2.0
+    assert config.class_weighting.max_weight == 2.0
     assert config.class_weighting.task_loss is True
 
     weighting = build_class_weighting(config)
@@ -244,8 +246,7 @@ def test_hydra_adaptive_kd_preset_builds_shared_weights(tmp_path):
     )
     assert isinstance(loss, ClassAdaptiveKDLoss)
     assert loss.class_weights is weighting
-    assert weighting.gamma == 2.0 and weighting.momentum == 0.5
-    assert (weighting.min_weight, weighting.max_weight) == (0.5, 3.0)
+    assert (weighting.min_weight, weighting.max_weight) == (0.5, 2.0)
 
 
 def test_hydra_adaptive_supervised_preset_has_no_distillation(tmp_path):
@@ -259,7 +260,7 @@ def test_hydra_adaptive_supervised_preset_has_no_distillation(tmp_path):
 
 
 @pytest.mark.parametrize("overrides, message", [
-    (["method=vanilla", "teacher=benchmark_segformer_b4", "+class_weighting.gamma=1.0"],
+    (["method=vanilla", "teacher=benchmark_segformer_b4", "+class_weighting.max_weight=3.0"],
      "only supported"),
     (["method=adaptive_supervised", "teacher=none", "class_weighting.task_loss=false"],
      "task_loss"),

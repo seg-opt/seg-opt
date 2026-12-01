@@ -1,10 +1,13 @@
 """Validation-adaptive per-class loss weights.
 
-The weights start uniform and are updated from the validation confusion matrix
-after every validation epoch: classes the model segments poorly (low IoU)
-receive a larger weight, so later epochs focus on them.  The same weights can
-scale the supervised task loss and, for ``method=adaptive``, the pixel-wise KD
-term, where each pixel is weighted by its ground-truth class.
+After every validation epoch each class weight is set to
+
+    w_c = clip((1 - IoU_c) / mean_k(1 - IoU_k), min_weight, max_weight)
+
+so classes the model segments poorly (low IoU) get a larger weight in the next
+training epoch.  The same weights can scale the supervised task loss and, for
+``method=adaptive``, the pixel-wise KD term, where each pixel is weighted by
+its ground-truth class.
 """
 
 import torch
@@ -23,16 +26,15 @@ from src.distillation.kd import (
 def class_weights_from_confusion(
     confusion: torch.Tensor,
     *,
-    gamma: float,
     min_weight: float,
     max_weight: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return target weights and a mask of classes present in ``confusion``.
+    """Return per-class weights and a mask of classes present in ``confusion``.
 
     ``confusion`` is a target-by-prediction matrix.  A present class gets
-    ``(1 - IoU) ** gamma`` normalized to mean 1 over present classes, then
-    clipped to ``[min_weight, max_weight]``.  Absent classes get weight 1 and
-    are reported through the mask so callers can keep their previous weight.
+    ``(1 - IoU)`` divided by its mean over present classes, clipped to
+    ``[min_weight, max_weight]``.  Absent classes get weight 1 and are
+    reported through the mask so callers can keep their previous weight.
     """
     if confusion.ndim != 2 or confusion.shape[0] != confusion.shape[1]:
         raise ValueError("confusion must be a square [C, C] matrix")
@@ -43,14 +45,14 @@ def class_weights_from_confusion(
     weights = torch.ones_like(intersection)
     if present.any():
         iou = intersection[present] / union[present]
-        # The epsilon keeps a perfectly segmented class from reaching zero.
-        raw = (1.0 - iou).clamp_min(0.0).add(1e-3).pow(gamma)
-        weights[present] = (raw / raw.mean()).clamp(min_weight, max_weight)
+        # The epsilon keeps the mean positive when every class is perfect.
+        error = (1.0 - iou).clamp_min(0.0) + 1e-3
+        weights[present] = (error / error.mean()).clamp(min_weight, max_weight)
     return weights.float(), present
 
 
 class AdaptiveClassWeights:
-    """Per-class weights driven by validation IoU, smoothed with an EMA.
+    """Per-class weights recomputed from each validation epoch's IoU.
 
     This is deliberately not an ``nn.Module``: the weights are training state,
     so they never enter a deployment ``state_dict``.  The Lightning module
@@ -61,23 +63,15 @@ class AdaptiveClassWeights:
         self,
         num_classes: int,
         *,
-        gamma: float = 1.0,
-        momentum: float = 0.5,
         min_weight: float = 0.5,
         max_weight: float = 3.0,
         task_loss: bool = True,
     ) -> None:
         if num_classes <= 0:
             raise ValueError("num_classes must be positive")
-        if gamma < 0:
-            raise ValueError("gamma must be non-negative")
-        if not 0 <= momentum < 1:
-            raise ValueError("momentum must be in [0, 1)")
         if not 0 < min_weight <= 1 <= max_weight:
             raise ValueError("weights must satisfy 0 < min_weight <= 1 <= max_weight")
         self.num_classes = num_classes
-        self.gamma = float(gamma)
-        self.momentum = float(momentum)
         self.min_weight = float(min_weight)
         self.max_weight = float(max_weight)
         self.task_loss = bool(task_loss)
@@ -86,17 +80,15 @@ class AdaptiveClassWeights:
 
     @torch.no_grad()
     def update_from_confusion(self, confusion: torch.Tensor) -> torch.Tensor:
-        """Blend weights derived from a validation confusion matrix into the state."""
+        """Replace the weights with those derived from a validation confusion matrix."""
         if confusion.shape != (self.num_classes, self.num_classes):
             raise ValueError("confusion matrix does not match the class count")
         target, present = class_weights_from_confusion(
             confusion.cpu(),
-            gamma=self.gamma,
             min_weight=self.min_weight,
             max_weight=self.max_weight,
         )
-        blended = self.momentum * self.weights + (1 - self.momentum) * target
-        self.weights = torch.where(present, blended, self.weights)
+        self.weights = torch.where(present, target, self.weights)
         self.updates += 1
         return self.weights.clone()
 

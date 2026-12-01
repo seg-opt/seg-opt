@@ -147,8 +147,6 @@ def build_class_weighting(config: BaselineConfig) -> AdaptiveClassWeights | None
         return None
     return AdaptiveClassWeights(
         config.num_classes,
-        gamma=settings.gamma,
-        momentum=settings.momentum,
         min_weight=settings.min_weight,
         max_weight=settings.max_weight,
         task_loss=settings.task_loss,
