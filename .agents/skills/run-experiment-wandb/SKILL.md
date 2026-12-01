@@ -27,16 +27,27 @@ cd && rm -rf "$tmp"
 ```
 
 **W&B login.** The person who owns the account must do this themselves.
-Never ask for, print, store or commit an API key. The key is saved in
-`~/.netrc`, which every job's container reads.
+Never ask for, print, store or commit an API key. The login host has no
+container runtime (`singularity`/`apptainer` exist only on compute nodes), so
+write the key straight into `~/.netrc`, which every job's container reads.
+The prompt does not echo the key:
+
+```bash
+read -rsp "W&B API key (https://wandb.ai/authorize): " key && echo &&
+  printf 'machine api.wandb.ai\n  login user\n  password %s\n' "$key" >> ~/.netrc &&
+  chmod 600 ~/.netrc && unset key
+```
+
+Then check the login from a short CPU job, which can run the container:
 
 ```bash
 image=$HOME/pl1200-01/project_data/containers/seg-opt/development/current.sif
-singularity exec "$image" wandb login            # paste the key from https://wandb.ai/authorize
-singularity exec "$image" python -c "import wandb; print(wandb.Api().viewer.username)"
+srun --account=pl1200-01 --partition=proxima-cpu --cpus-per-task=1 --mem=2G --time=00:05:00 \
+  bash -c 'R=$(command -v singularity || command -v apptainer)
+           "$R" exec "$0" python -c "import wandb; print(wandb.Api().viewer.username)"' "$image"
 ```
 
-The second command must print the account's username. The account must also
+It must print the account's username. The account must also
 be a member of the `ogrodowskijedrzej-put` team: check that
 https://wandb.ai/ogrodowskijedrzej-put opens for it. If either check fails,
 stop: full jobs would fail or log to the wrong account.
