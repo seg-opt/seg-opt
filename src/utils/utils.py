@@ -146,14 +146,20 @@ class TrainingConfig:
     precision: Literal["fp32", "fp16", "bf16"] = "bf16"
     logging_steps: int = 20
     seed: int = 42
+    devices: int = 1
 
     def __post_init__(self) -> None:
         if self.epochs <= 0 or self.batch_size <= 0:
             raise ValueError("epochs and batch_size must be positive")
         if self.accumulate_grad_batches <= 0:
             raise ValueError("accumulate_grad_batches must be positive")
-        if self.batch_size * self.accumulate_grad_batches != 16:
-            raise ValueError("canonical effective batch size must equal 16")
+        if isinstance(self.devices, bool) or not isinstance(self.devices, int) or not 1 <= self.devices <= 8:
+            raise ValueError("devices must be an integer number of GPUs from 1 to 8")
+        if self.batch_size * self.accumulate_grad_batches * self.devices != 16:
+            raise ValueError(
+                "canonical effective batch size must equal 16: "
+                "batch_size x accumulate_grad_batches x devices"
+            )
         if self.learning_rate <= 0:
             raise ValueError("learning_rate must be positive")
         if self.backbone_learning_rate is not None and self.backbone_learning_rate <= 0:

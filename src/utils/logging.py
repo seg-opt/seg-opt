@@ -5,7 +5,12 @@ from pathlib import Path
 from lightning.pytorch.loggers import WandbLogger
 
 
-def configure_logging(output_dir: str | Path, verbose: bool = False) -> logging.Logger:
+def configure_logging(
+    output_dir: str | Path,
+    verbose: bool = False,
+    *,
+    filename: str = "train.log",
+) -> logging.Logger:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -26,7 +31,7 @@ def configure_logging(output_dir: str | Path, verbose: bool = False) -> logging.
     console.setFormatter(formatter)
     logger.addHandler(console)
 
-    file_handler = logging.FileHandler(output_dir / "train.log", encoding="utf-8")
+    file_handler = logging.FileHandler(output_dir / filename, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)

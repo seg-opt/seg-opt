@@ -187,6 +187,30 @@ def test_submit_composes_once_and_uses_slurm_dependency(launcher):
     assert train["args"][8:] == []
 
 
+def test_training_devices_select_gpus_tasks_and_memory(launcher):
+    _, _, trace, _ = launcher
+    submission = submit(
+        launcher, "student=segformer_b2", "training.devices=2",
+        "training.batch_size=8", "training.accumulate_grad_batches=1",
+    )
+    assert submission.returncode == 0, submission.stderr
+    smoke_options = json.loads((trace / "101.json").read_text())
+    train_options = json.loads((trace / "102.json").read_text())
+    for options in (smoke_options, train_options):
+        assert "--gpus-per-node=2" in options and "--ntasks-per-node=2" in options
+    assert "--mem=128G" in smoke_options and "--mem=256G" in train_options
+    train = run_job(launcher, 102)
+    assert train["args"][4:6] == ["--devices", "2"]
+    assert load_config(Path(train["args"][3])).training.devices == 2
+
+
+def test_training_devices_must_keep_effective_batch(launcher):
+    _, _, trace, _ = launcher
+    submission = submit(launcher, "student=segformer_b2", "training.devices=2")
+    assert submission.returncode != 0
+    assert not list(trace.glob("*.sbatch"))
+
+
 @pytest.mark.parametrize("overrides", [(), ("student=unknown",)])
 def test_invalid_composition_never_submits(launcher, overrides):
     _, output, trace, _ = launcher

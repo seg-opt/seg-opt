@@ -1,11 +1,13 @@
 import argparse
 import shutil
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import lightning as L
 import torch
+import yaml
 
 from src.baselines import BaselineComponents, build_baseline
 from src.data.dataset import MASK_VARIANTS, MaskVariant
@@ -89,6 +91,30 @@ def _checkpoint_epoch(path: Path) -> int:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     epoch = checkpoint.get("epoch", -1)
     return int(epoch)
+
+
+def wait_for_artifact_directory(
+    output_dir: Path,
+    *,
+    timeout_seconds: float = 900.0,
+    poll_seconds: float = 2.0,
+) -> BaselineConfig:
+    """Wait until rank 0 has written the resolved config, then load it.
+
+    Used by the non-zero ranks of a multi-GPU run, which must not create or
+    check the artifact directory themselves.
+    """
+    config_path = output_dir.expanduser().resolve() / "config.yaml"
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if config_path.is_file():
+            try:
+                return load_config(config_path)
+            except (OSError, ValueError, yaml.YAMLError):
+                pass  # rank 0 may still be writing the file
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"rank 0 did not write {config_path} in {timeout_seconds:.0f} s")
+        time.sleep(poll_seconds)
 
 
 def prepare_artifact_directory(
@@ -190,6 +216,8 @@ def evaluate_checkpoint(
             limit_val_batches=limit,
             limit_test_batches=limit,
             num_sanity_val_steps=0,
+            # Each process evaluates the full split; metrics are all-reduced.
+            use_distributed_sampler=False,
         )
 
     trainer.validate(
@@ -261,7 +289,8 @@ def evaluate_checkpoint(
     distillation = _distillation_artifact(config)
     if distillation is not None:
         artifact["distillation"] = distillation
-    write_json(output_dir / "metrics.json", artifact)
+    if trainer.is_global_zero:
+        write_json(output_dir / "metrics.json", artifact)
     return artifact
 
 
