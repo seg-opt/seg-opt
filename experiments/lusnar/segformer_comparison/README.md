@@ -18,9 +18,15 @@ scenes: Moon_1–7 for training, Moon_8 for validation, Moon_9 for testing.
 [Results](../RESULTS.md) compares these runs with adaptive class weighting and
 the DINOv3 teacher.
 
+## Configs
+
+The `segformer_*.yaml` files and `references/segformer_b4.yaml` (the teacher)
+record the settings used for these runs. Students used batch 8 × accumulation 2;
+the teacher used batch 2 × accumulation 8. Use the commands below for new runs.
+
 ## Submit
 
-The shared Hydra presets reproduce the settings of these runs. From the
+The shared Hydra presets reproduce the settings of the six student runs. From the
 repository root on the Eagle login host, with `OUTPUT_PATH` containing
 `lusnar/teachers/segformer_b4/seed42`:
 
