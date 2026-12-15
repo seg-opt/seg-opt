@@ -163,18 +163,18 @@ The script is a convenience wrapper; these are the underlying commands.
 
 ```bash
 # single file
-scp -i <private_key> data/foo.zip <username>@eagle.man.poznan.pl:pl1200-01/project_data/
+scp -i <private_key> data/foo.zip <username>@ssh.hpc.pcss.pl:pl1200-01/project_data/
 
 # resumable, with progress
 rsync -h --info=progress2 --partial --append-verify \
   -e "ssh -i <private_key>" \
-  data/foo.zip <username>@eagle.man.poznan.pl:pl1200-01/project_data/
+  data/foo.zip <username>@ssh.hpc.pcss.pl:pl1200-01/project_data/
 
 # whole directory
-scp -r -i <private_key> data/ <username>@eagle.man.poznan.pl:pl1200-01/project_data/
+scp -r -i <private_key> data/ <username>@ssh.hpc.pcss.pl:pl1200-01/project_data/
 
 # pulling results back
-scp -i <private_key> <username>@eagle.man.poznan.pl:pl1200-01/project_data/results.zip .
+scp -i <private_key> <username>@ssh.hpc.pcss.pl:pl1200-01/project_data/results.zip .
 ```
 
 | Part                             | Meaning                                                            |
@@ -189,7 +189,7 @@ scp -i <private_key> <username>@eagle.man.poznan.pl:pl1200-01/project_data/resul
 
 | Symptom                                  | Cause / fix                                                                          |
 | ---------------------------------------- | ------------------------------------------------------------------------------------ |
-| `Permission denied (publickey)`           | Wrong `SSH_KEY` or `USERNAME` in the env file; check with `bash scripts/connect_to_cluster.sh`. |
+| `Permission denied (publickey)`           | Wrong `SSH_KEY` or `USERNAME` in the env file, or the public key is not registered; see [Connecting to PCSS Eagle](connection.md). |
 | `error: .env.prod not found`               | Copy [`.env.example`](../../.env.example) and fill it in.                               |
 | `Disk quota exceeded`                     | You are writing to `~` instead of a grant directory, or the grant is full (`df -h ~/pl1200-01/project_data`). |
 | `error: checksum mismatch`                 | Transfer truncated — delete the remote file and re-run.                              |
