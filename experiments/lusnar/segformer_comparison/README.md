@@ -39,3 +39,7 @@ done
 ```
 
 See `experiments/README.md` for launcher options and W&B setup.
+
+`submit.sh`, `run.sbatch` and `teacher.sbatch` are the original launchers for
+the YAML configs, kept as a record. They default to W&B offline mode; to rerun
+them, first export `WANDB_MODE=online` and `WANDB_ENTITY=ogrodowskijedrzej-put`.
