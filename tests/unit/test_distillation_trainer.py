@@ -1,8 +1,13 @@
+import pytest
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from src.baselines import build_distillation_loss
+from src.distillation.feature_kd import LinearProjector, LogitFeatureKDLoss
 from src.distillation.kd import PixelWiseKDLoss
+from src.models.segmentation import FeatureTap
+from src.utils.utils import DistillationConfig, TeacherConfig
 from src.train.losses import SegmentationLoss
 from src.train.trainer import (
     BaselineModule,
@@ -124,3 +129,104 @@ def test_distillation_lightning_checkpoint_is_evaluable_without_teacher(tmp_path
         total_steps=1,
     )
     baseline.load_state_dict(state, strict=True)
+
+
+class TinyFeatureSegmentationModel(TinySegmentationModel):
+    def __init__(self, num_classes):
+        super().__init__(num_classes)
+        self.logit_conversions = 0
+
+    def distillation_feature_tap(self):
+        return FeatureTap(self.projection, self.projection.out_channels, use_input=False)
+
+    def to_distillation_logits(self, scores):
+        self.logit_conversions += 1
+        return scores
+
+
+def logit_feature_config(**overrides):
+    return DistillationConfig(
+        method="logit_feature",
+        teacher=TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt"),
+        **{"spatial_stride": 2, "feature_spatial_stride": 2, "cap_num_heads": 2, **overrides},
+    )
+
+
+@pytest.mark.parametrize(
+    ("logit_weight", "feature_weight", "projector"),
+    [
+        (1, 0.1, "linear"),
+        (1, 0.1, "conv"),
+        (1, 0.1, "cap"),
+        (0, 0.1, "linear"),
+        (1, 0, "linear"),
+    ],
+)
+def test_logit_feature_training_and_ablation(logit_weight, feature_weight, projector):
+    student = TinyFeatureSegmentationModel(4)
+    teacher = TinyFeatureSegmentationModel(4)
+    config = logit_feature_config(
+        vanilla_weight=logit_weight,
+        feature_weight=feature_weight,
+        feature_projector=projector,
+        feature_conv_depth=1,
+    )
+    distillation_loss = build_distillation_loss(
+        config, num_classes=4, ignore_index=255, student=student, teacher=teacher,
+        image_size=(8, 8),
+    )
+    module = DistillationModule(
+        student, SegmentationLoss(4), teacher=teacher, distillation_loss=distillation_loss,
+        head_learning_rate=1e-3, class_names=["background", "sky", "small_rock", "large_rock"],
+    )
+    logs = {}
+    module.log = lambda name, value, **kwargs: logs.update({name: value})
+
+    module.training_step(make_batch(), batch_idx=0).backward()
+
+    assert student.forward_calls == teacher.forward_calls == 1
+    assert student.logit_conversions == teacher.logit_conversions == bool(logit_weight)
+    assert (logs["train/distillation_weighted_vanilla"].item() > 0) == bool(logit_weight)
+    assert student.projection.weight.grad is not None
+    assert teacher.projection.weight.grad is None
+    assert not teacher.training
+    if not feature_weight:
+        assert isinstance(distillation_loss, PixelWiseKDLoss)
+        return
+    assert isinstance(distillation_loss, LogitFeatureKDLoss)
+    assert logs["train/distillation_weighted_feature"].item() > 0
+    projector_parameters = list(distillation_loss.projector.parameters())
+    # DDP without find_unused_parameters needs a gradient for every projector parameter.
+    assert all(parameter.grad is not None for parameter in projector_parameters)
+    optimized = {id(p) for group in module._optimizer_groups() for p in group["params"]}
+    assert all(id(parameter) in optimized for parameter in projector_parameters)
+    assert not any(key.startswith("distillation_loss.") for key in module.state_dict())
+
+
+def test_logit_feature_rejects_image_size_not_divisible_by_feature_stride():
+    model = TinyFeatureSegmentationModel(4)
+    with pytest.raises(ValueError, match="divisible by feature_spatial_stride"):
+        build_distillation_loss(
+            logit_feature_config(feature_spatial_stride=3),
+            num_classes=4, ignore_index=255, student=model, teacher=model, image_size=(8, 8),
+        )
+
+
+def test_feature_cosine_loss_excludes_ignored_pixels():
+    projector = LinearProjector(2, 2)
+    with torch.no_grad():
+        projector.weight.copy_(torch.eye(2).reshape(2, 2, 1, 1))
+    loss = LogitFeatureKDLoss(
+        PixelWiseKDLoss(num_classes=2, weight=0),
+        projector,
+        feature_weight=0.1,
+        feature_spatial_stride=1,
+    )
+    student = torch.tensor([[[[1., 1., 1.]], [[0., 0., 0.]]]])
+    teacher = torch.tensor([[[[2., 0., -1.]], [[0., 1., 0.]]]])
+    labels = torch.tensor([[[0, 1, 255]]])
+
+    result = loss(student, teacher, student, teacher, labels)
+
+    assert result.components["raw_feature"].item() == pytest.approx(0.5)
+    assert result.total.item() == pytest.approx(0.05)

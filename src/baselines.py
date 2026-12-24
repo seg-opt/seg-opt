@@ -20,6 +20,12 @@ from src.distillation.adaptive import (
     ClassAdaptiveKDLoss,
     class_weights_from_frequency,
 )
+from src.distillation.feature_kd import (
+    AttentionProjector,
+    ConvProjector,
+    LinearProjector,
+    LogitFeatureKDLoss,
+)
 from src.distillation.kd import PixelWiseKDLoss
 from src.distillation.sard import SARDLoss
 from src.data.processors import SegmentationImageProcessor
@@ -130,6 +136,7 @@ def build_baseline(
                 student=model,
                 teacher=teacher,
                 class_weighting=module_args["class_weighting"],
+                image_size=(config.data.image_height, config.data.image_width),
             ),
             **module_args,
         )
@@ -242,7 +249,8 @@ def build_distillation_loss(
     student: SemanticSegmenter | None = None,
     teacher: SemanticSegmenter | None = None,
     class_weighting: AdaptiveClassWeights | None = None,
-) -> PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss:
+    image_size: tuple[int, int] | None = None,
+) -> PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss | LogitFeatureKDLoss:
     if config.method == "adaptive":
         if class_weighting is None or class_weighting.num_classes != num_classes:
             raise ValueError("adaptive KD needs class weights for the configured classes")
@@ -271,12 +279,44 @@ def build_distillation_loss(
             spatial_stride=config.spatial_stride,
             ignore_index=ignore_index,
         )
-    return PixelWiseKDLoss(
+    logit_loss = PixelWiseKDLoss(
         num_classes=num_classes,
         weight=config.vanilla_weight,
         temperature=config.vanilla_temperature,
         spatial_stride=config.spatial_stride,
         ignore_index=ignore_index,
+    )
+    if config.method != "logit_feature" or not config.feature_weight:
+        return logit_loss
+    if student is None or teacher is None or image_size is None:
+        raise ValueError(
+            "logit_feature needs the student, teacher and image size to build its projector"
+        )
+    stride = config.feature_spatial_stride
+    if image_size[0] % stride or image_size[1] % stride:
+        raise ValueError("image size must be divisible by feature_spatial_stride")
+    student_channels = student.distillation_feature_tap().channels
+    teacher_channels = teacher.distillation_feature_tap().channels
+    if config.feature_projector == "conv":
+        projector = ConvProjector(
+            student_channels, teacher_channels, depth=config.feature_conv_depth
+        )
+    elif config.feature_projector == "cap":
+        projector = AttentionProjector(
+            student_channels,
+            teacher_channels,
+            hw_dims=(image_size[0] // stride, image_size[1] // stride),
+            num_heads=config.cap_num_heads,
+            softmax_scale=config.cap_softmax_scale,
+        )
+    else:
+        projector = LinearProjector(student_channels, teacher_channels)
+    return LogitFeatureKDLoss(
+        logit_loss,
+        projector,
+        feature_weight=config.feature_weight,
+        feature_spatial_stride=stride,
+        feature_loss=config.feature_loss,
     )
 
 

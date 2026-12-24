@@ -10,9 +10,11 @@ from src.baselines import load_distillation_teacher
 from src.utils.artifacts import parameter_counts, sha256_file, to_builtin, write_json
 from src.utils.utils import (
     BASELINE_NAMES,
+    DistillationConfig,
     TeacherConfig,
     TrainingConfig,
     load_config,
+    resolved_config,
     write_resolved_config,
 )
 
@@ -214,6 +216,12 @@ def test_strong_teacher_configs_do_not_reuse_the_unverified_historical_checkpoin
     )
 
 
+LOGIT_FEATURE_FIELDS = {
+    "feature_weight", "feature_spatial_stride", "feature_projector", "feature_loss",
+    "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
+}
+
+
 @pytest.mark.parametrize("method", ["vanilla", "sard"])
 def test_legacy_distillation_config_drops_inactive_fields(tmp_path, method):
     config = load_hydra_config(
@@ -229,6 +237,7 @@ def test_legacy_distillation_config_drops_inactive_fields(tmp_path, method):
         "edge_temperature": 1.0, "prm": True, "pom": True,
     }
     assert legacy_fields.keys().isdisjoint(raw["distillation"])
+    assert LOGIT_FEATURE_FIELDS.isdisjoint(raw["distillation"])
     raw["distillation"].update(legacy_fields)
     config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
 
@@ -511,3 +520,49 @@ def test_standalone_lusnar_configuration(tmp_path):
         replace(config.data, class_names=tuple(reversed(config.data.class_names)))
     with pytest.raises(ValueError, match="only supports mask_variant"):
         replace(config.data, mask_variant="clean")
+
+
+def test_logit_feature_hydra_preset_round_trip(tmp_path):
+    config = load_hydra_config(
+        tmp_path, "dataset=cityscapes", "method=logit_feature",
+        "teacher=cityscapes_dinov3_mask2former", "student=segformer_b0",
+    )
+    settings = resolved_config(config)["distillation"]
+    assert settings.items() >= {
+        "method": "logit_feature",
+        "spatial_stride": 8,
+        "vanilla_weight": 1.0,
+        "vanilla_temperature": 1.0,
+        "feature_weight": 1.0,
+        "feature_spatial_stride": 16,
+        "feature_projector": "linear",
+        "feature_loss": "cosine",
+        "feature_conv_depth": 4,
+        "cap_num_heads": 8,
+        "cap_softmax_scale": 5.0,
+    }.items()
+
+    config_path = tmp_path / "logit_feature.yaml"
+    write_resolved_config(config, config_path)
+    assert load_config(config_path) == config
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"vanilla_weight": 0, "feature_weight": 0}, "non-zero vanilla_weight or feature_weight"),
+        ({"feature_weight": -1}, "feature_weight must be non-negative"),
+        ({"feature_spatial_stride": 0}, "must be positive"),
+        ({"feature_conv_depth": 0}, "must be positive"),
+        ({"cap_num_heads": 0}, "must be positive"),
+        ({"cap_softmax_scale": 0}, "must be positive"),
+        ({"feature_projector": "mlp"}, "feature_projector"),
+        ({"feature_loss": "l1"}, "feature_loss"),
+    ],
+)
+def test_logit_feature_config_validation(overrides, message):
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    DistillationConfig(method="logit_feature", teacher=teacher, vanilla_weight=0)
+    DistillationConfig(method="logit_feature", teacher=teacher, feature_weight=0)
+    with pytest.raises(ValueError, match=message):
+        DistillationConfig(method="logit_feature", teacher=teacher, **overrides)

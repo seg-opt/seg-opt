@@ -205,9 +205,9 @@ class TeacherConfig:
 
 @dataclass(frozen=True)
 class DistillationConfig:
-    """Validated settings shared by vanilla KD, adaptive KD, and SARD experiments."""
+    """Validated settings shared by vanilla KD, adaptive KD, SARD, and logit+feature KD."""
 
-    method: Literal["vanilla", "adaptive", "sard"]
+    method: Literal["vanilla", "adaptive", "sard", "logit_feature"]
     teacher: TeacherConfig
     spatial_stride: int = 8
     vanilla_weight: float = 1.0
@@ -223,10 +223,19 @@ class DistillationConfig:
     sard_denoiser_hidden_channels: int = 128
     adaptive_weight: float = 1.0
     adaptive_temperature: float = 1.0
+    feature_weight: float = 1.0
+    feature_spatial_stride: int = 16
+    feature_projector: Literal["linear", "conv", "cap"] = "linear"
+    feature_loss: Literal["cosine", "mse"] = "cosine"
+    feature_conv_depth: int = 4
+    cap_num_heads: int = 8
+    cap_softmax_scale: float = 5.0
 
     def __post_init__(self) -> None:
-        if self.method not in {"vanilla", "adaptive", "sard"}:
-            raise ValueError("distillation method must be 'vanilla', 'adaptive' or 'sard'")
+        if self.method not in {"vanilla", "adaptive", "sard", "logit_feature"}:
+            raise ValueError(
+                "distillation method must be 'vanilla', 'adaptive', 'sard' or 'logit_feature'"
+            )
         if self.spatial_stride <= 0:
             raise ValueError("distillation spatial_stride must be positive")
         if self.vanilla_weight < 0:
@@ -235,6 +244,27 @@ class DistillationConfig:
             raise ValueError("vanilla_temperature must be positive")
         if self.method == "vanilla" and self.vanilla_weight == 0:
             raise ValueError("vanilla distillation requires vanilla_weight > 0")
+        if self.method == "logit_feature":
+            if min(
+                self.feature_spatial_stride,
+                self.feature_conv_depth,
+                self.cap_num_heads,
+                self.cap_softmax_scale,
+            ) <= 0:
+                raise ValueError(
+                    "feature_spatial_stride, feature_conv_depth, cap_num_heads and "
+                    "cap_softmax_scale must be positive"
+                )
+            if self.feature_weight < 0:
+                raise ValueError("feature_weight must be non-negative")
+            if not (self.vanilla_weight or self.feature_weight):
+                raise ValueError(
+                    "logit_feature requires a non-zero vanilla_weight or feature_weight"
+                )
+            if self.feature_projector not in {"linear", "conv", "cap"}:
+                raise ValueError("feature_projector must be 'linear', 'conv' or 'cap'")
+            if self.feature_loss not in {"cosine", "mse"}:
+                raise ValueError("feature_loss must be 'cosine' or 'mse'")
         if self.adaptive_weight <= 0:
             raise ValueError("adaptive_weight must be positive")
         if self.adaptive_temperature <= 0:
@@ -369,7 +399,9 @@ def _load_distillation_config(value: Any) -> DistillationConfig | None:
         ):
             raw.pop(key, None)
     elif raw.get("method") == "bpkd":
-        raise ValueError("distillation method must be 'vanilla', 'adaptive' or 'sard'")
+        raise ValueError(
+            "distillation method must be 'vanilla', 'adaptive', 'sard' or 'logit_feature'"
+        )
     _reject_unknown_fields(
         raw, {f.name for f in fields(DistillationConfig)}, "distillation"
     )
@@ -451,9 +483,21 @@ def load_config(path: str | Path) -> BaselineConfig:
     )
 
 
+_LOGIT_FEATURE_FIELDS = (
+    "feature_weight", "feature_spatial_stride", "feature_projector", "feature_loss",
+    "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
+)
+
+
 def resolved_config(config: BaselineConfig) -> dict[str, Any]:
     """Return a YAML/JSON-safe representation of a validated configuration."""
-    return asdict(config)
+    values = asdict(config)
+    distillation = values["distillation"]
+    # Keep resolved configs of the other methods identical to before logit_feature.
+    if distillation is not None and distillation["method"] != "logit_feature":
+        for key in _LOGIT_FEATURE_FIELDS:
+            distillation.pop(key)
+    return values
 
 
 def write_resolved_config(config: BaselineConfig, path: str | Path) -> None:

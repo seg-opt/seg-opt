@@ -19,6 +19,7 @@ from src.data.dataset import _decode_lusnar_pair
 from src.data.processors import SegmentationImageProcessor
 from src.data.transforms import EvalSegmentationTransform
 from src.distillation.adaptive import AdaptiveClassWeights
+from src.distillation.feature_kd import LogitFeatureKDLoss
 from src.distillation.kd import DistillationLossResult
 from src.distillation.sard import capture_features
 from src.train.metrics import SegmentationMetrics
@@ -479,10 +480,24 @@ class DistillationModule(BaselineModule):
             task_loss, scores = self._loss_and_scores(images, labels)
         self.teacher.eval()
         with torch.no_grad(), capture_features(self.teacher) as teacher_features:
-            self.teacher(images)
+            teacher_scores = self.teacher(images)
         if student_features.value is None or teacher_features.value is None:
             raise RuntimeError("feature tap did not fire during the forward pass")
+        if not isinstance(self.distillation_loss, LogitFeatureKDLoss):
+            result = self.distillation_loss(
+                student_features.value,
+                teacher_features.value,
+                labels,
+            )
+            return task_loss, scores, result
+        student_logits, teacher_logits = scores, teacher_scores
+        # A disabled logit term ignores its inputs, so skip the conversion.
+        if self.distillation_loss.logit_loss.enabled:
+            student_logits = self._distillation_logits(self.model, scores)
+            teacher_logits = self._distillation_logits(self.teacher, teacher_scores)
         result = self.distillation_loss(
+            student_logits,
+            teacher_logits,
             student_features.value,
             teacher_features.value,
             labels,

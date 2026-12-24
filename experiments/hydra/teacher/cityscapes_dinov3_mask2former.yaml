@@ -1,0 +1,17 @@
+# @package _global_
+
+distillation:
+  teacher:
+    checkpoint_path: results/projector_kd/cityscapes/teacher_dinov3_mask2former/seed42/checkpoints/best.ckpt
+    config_path: teacher_config.yaml
+_teacher_overrides:
+  - dataset=cityscapes
+  - method=supervised
+  - teacher=none
+  - student=dinov3_vitl16_mask2former
+  - training.output_dir=results/projector_kd/cityscapes/teacher_dinov3_mask2former/seed42
+  - training.devices=2
+  - training.batch_size=1
+  - training.accumulate_grad_batches=8
+  - training.learning_rate=0.0001
+  - training.backbone_learning_rate=null

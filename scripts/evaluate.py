@@ -18,7 +18,12 @@ from src.utils.artifacts import (
     write_json,
 )
 from src.utils.logging import configure_logging
-from src.utils.utils import BaselineConfig, load_config, write_resolved_config
+from src.utils.utils import (
+    BaselineConfig,
+    load_config,
+    resolved_config,
+    write_resolved_config,
+)
 
 
 PRECISION = {"fp32": "32-true", "fp16": "16-mixed", "bf16": "bf16-mixed"}
@@ -161,7 +166,7 @@ def prepare_artifact_directory(
 def _distillation_artifact(config: BaselineConfig) -> dict[str, Any] | None:
     if config.distillation is None:
         return None
-    settings = asdict(config.distillation)
+    settings = resolved_config(config)["distillation"]
     teacher = settings.pop("teacher")
     teacher_config = Path(teacher["config_path"])
     teacher_checkpoint = Path(teacher["checkpoint_path"])
