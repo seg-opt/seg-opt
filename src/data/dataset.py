@@ -442,6 +442,8 @@ class LunarDataset(Dataset):
     def frame_ids(self) -> tuple[str, ...]:
         if self.split_manifest is not None and self.split_manifest.dataset == "lusnar":
             return tuple(f"{image.parents[2].name}/{image.stem}" for image, _ in self.pairs)
+        if self.split_manifest is not None and self.split_manifest.dataset in {"cityscapes", "ade20k"}:
+            return tuple(image.stem for image, _ in self.pairs)
         return tuple(_frame_id(pair[0]) for pair in self.pairs)
 
     @property
