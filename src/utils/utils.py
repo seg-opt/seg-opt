@@ -15,6 +15,7 @@ BaselineName = Literal[
     "segformer_b4",
     "dinov3_vitl16",
     "dinov3_vitl16_mask2former",
+    "dinov3_vitl16_upernet",
     "mask2former_swinl",
 ]
 
@@ -28,6 +29,7 @@ BASELINE_NAMES = {
     "segformer_b4",
     "dinov3_vitl16",
     "dinov3_vitl16_mask2former",
+    "dinov3_vitl16_upernet",
     "mask2former_swinl",
 }
 CLASS_NAMES = ("background", "sky", "small_rock", "large_rock")
@@ -62,6 +64,8 @@ class ModelConfig:
             and not self.freeze_backbone
         ):
             raise ValueError("the canonical DINOv3 baselines require a frozen backbone")
+        if self.name == "dinov3_vitl16_upernet" and self.freeze_backbone:
+            raise ValueError("DINOv3 UPerNet fine-tunes its backbone")
 
 
 @dataclass(frozen=True)

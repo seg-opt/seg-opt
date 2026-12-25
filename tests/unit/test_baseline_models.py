@@ -85,6 +85,7 @@ def test_baseline_dispatch_is_limited_to_supported_models():
         "segformer_b4",
         "dinov3_vitl16",
         "dinov3_vitl16_mask2former",
+        "dinov3_vitl16_upernet",
         "mask2former_swinl",
     )
     with pytest.raises(ValueError, match="unsupported baseline"):

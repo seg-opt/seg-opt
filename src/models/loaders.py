@@ -4,6 +4,7 @@ from src.models.dinov3_mask2former import (
     DINOv3Mask2FormerSegmenter,
     DINOv3PyramidBackbone,
 )
+from src.models.dinov3_upernet import DINOv3UperNetSegmenter
 from src.models.fast_scnn import FastSCNN
 from src.models.resnet_unet import ResNet34UNet, ResNet101UNet
 from src.models.segmentation import (
@@ -24,6 +25,7 @@ BASELINE_MODEL_NAMES = (
     "segformer_b4",
     "dinov3_vitl16",
     "dinov3_vitl16_mask2former",
+    "dinov3_vitl16_upernet",
     "mask2former_swinl",
 )
 
@@ -34,6 +36,7 @@ DEFAULT_MODEL_IDS = {
     "segformer_b4": "nvidia/mit-b4",
     "dinov3_vitl16": "facebook/dinov3-vitl16-pretrain-lvd1689m",
     "dinov3_vitl16_mask2former": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+    "dinov3_vitl16_upernet": "facebook/dinov3-vitl16-pretrain-lvd1689m",
     "mask2former_swinl": "facebook/mask2former-swin-large-ade-semantic",
 }
 
@@ -182,6 +185,15 @@ def _build_dinov3_mask2former(
     )
 
 
+def _build_dinov3_upernet(
+    model_id: str,
+    class_names: Sequence[str],
+) -> DINOv3UperNetSegmenter:
+    from transformers import AutoModel
+
+    return DINOv3UperNetSegmenter(AutoModel.from_pretrained(model_id), class_names)
+
+
 def load_model(
     model_name: str,
     *,
@@ -229,6 +241,11 @@ def load_model(
             decoder_model_id or DEFAULT_MASK2FORMER_DECODER_ID,
             names,
             ignore_index=ignore_index,
+        )
+    if model_name == "dinov3_vitl16_upernet":
+        return _build_dinov3_upernet(
+            model_id or DEFAULT_MODEL_IDS[model_name],
+            names,
         )
     return _build_mask2former(
         model_id or DEFAULT_MODEL_IDS[model_name],
