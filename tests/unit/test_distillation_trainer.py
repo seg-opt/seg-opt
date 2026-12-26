@@ -5,6 +5,7 @@ from torch.utils.data import DataLoader
 
 from src.baselines import build_distillation_loss
 from src.distillation.feature_kd import LinearProjector, LogitFeatureKDLoss
+from src.distillation.function_matching import mixed_view
 from src.distillation.kd import PixelWiseKDLoss
 from src.models.segmentation import FeatureTap
 from src.utils.utils import DistillationConfig, TeacherConfig
@@ -230,3 +231,105 @@ def test_feature_cosine_loss_excludes_ignored_pixels():
 
     assert result.components["raw_feature"].item() == pytest.approx(0.5)
     assert result.total.item() == pytest.approx(0.05)
+
+
+class RecordingSegmentationModel(TinySegmentationModel):
+    def __init__(self, num_classes):
+        super().__init__(num_classes)
+        self.inputs = []
+
+    def forward(self, inputs):
+        self.inputs.append(inputs)
+        return super().forward(inputs)
+
+
+class FailingTeacher(TinySegmentationModel):
+    def forward(self, inputs):
+        raise AssertionError("the labels control must not call the teacher")
+
+
+class RecordingKDLoss(PixelWiseKDLoss):
+    def forward(self, student_logits, teacher_logits, labels):
+        self.labels = labels
+        return super().forward(student_logits, teacher_logits, labels)
+
+
+class RecordingCriterion(SegmentationLoss):
+    def forward(self, scores, labels):
+        self.labels = getattr(self, "labels", []) + [labels]
+        return super().forward(scores, labels)
+
+
+def function_matching_module(teacher, fm_target):
+    return DistillationModule(
+        RecordingSegmentationModel(4),
+        RecordingCriterion(4),
+        teacher=teacher,
+        distillation_loss=RecordingKDLoss(num_classes=4, spatial_stride=1),
+        head_learning_rate=1e-3,
+        class_names=["background", "sky", "small_rock", "large_rock"],
+        fm_target=fm_target,
+    )
+
+
+def run_function_matching_step(module):
+    logs = {}
+    module.log = lambda name, value, **kwargs: logs.update({name: value})
+    module.train()
+    batch = make_batch()
+    torch.manual_seed(0)
+    loss = module.training_step(batch, batch_idx=0)
+    loss.backward()
+    torch.manual_seed(0)
+    mixed_images, mixed_labels = mixed_view(
+        batch["pixel_values"], batch["labels"], min_zoom=0.5, cutmix_probability=1.0,
+        ignore_index=255,
+    )
+    assert not torch.equal(mixed_images, batch["pixel_values"])
+    assert not torch.equal(mixed_labels, batch["labels"])
+    return batch, mixed_images, mixed_labels, loss, logs
+
+
+def test_function_matching_teacher_sees_only_the_mixed_view():
+    teacher = RecordingSegmentationModel(4)
+    module = function_matching_module(teacher, "teacher")
+
+    batch, mixed_images, mixed_labels, loss, logs = run_function_matching_step(module)
+
+    assert torch.isfinite(loss)
+    student = module.model
+    assert len(student.inputs) == 2
+    assert torch.equal(student.inputs[0], batch["pixel_values"])
+    assert torch.equal(student.inputs[1], mixed_images)
+    assert len(teacher.inputs) == 1
+    assert torch.equal(teacher.inputs[0], mixed_images)
+    assert torch.equal(module.distillation_loss.labels, mixed_labels)
+    assert len(module.criterion.labels) == 1
+    assert torch.equal(module.criterion.labels[0], batch["labels"])
+    assert not teacher.training
+    assert teacher.projection.weight.grad is None
+    assert student.projection.weight.grad is not None
+    assert logs["train/distillation_weighted_vanilla"].item() > 0
+    torch.testing.assert_close(
+        logs["train/loss"], logs["train/task_loss"] + logs["train/distillation_loss"]
+    )
+
+
+def test_function_matching_labels_control_never_calls_the_teacher():
+    module = function_matching_module(FailingTeacher(4), "labels")
+
+    batch, mixed_images, mixed_labels, loss, logs = run_function_matching_step(module)
+
+    assert torch.isfinite(loss)
+    student = module.model
+    assert len(student.inputs) == 2
+    assert torch.equal(student.inputs[0], batch["pixel_values"])
+    assert torch.equal(student.inputs[1], mixed_images)
+    assert len(module.criterion.labels) == 2
+    assert torch.equal(module.criterion.labels[0], batch["labels"])
+    assert torch.equal(module.criterion.labels[1], mixed_labels)
+    assert student.projection.weight.grad is not None
+    assert logs["train/distillation_fm_task_loss"].item() > 0
+    torch.testing.assert_close(
+        logs["train/loss"], logs["train/task_loss"] + logs["train/distillation_loss"]
+    )

@@ -209,9 +209,9 @@ class TeacherConfig:
 
 @dataclass(frozen=True)
 class DistillationConfig:
-    """Validated settings shared by vanilla KD, adaptive KD, SARD, and logit+feature KD."""
+    """Validated settings for vanilla (optionally FM), adaptive, SARD, and logit+feature KD."""
 
-    method: Literal["vanilla", "adaptive", "sard", "logit_feature"]
+    method: Literal["vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"]
     teacher: TeacherConfig
     spatial_stride: int = 8
     vanilla_weight: float = 1.0
@@ -234,11 +234,15 @@ class DistillationConfig:
     feature_conv_depth: int = 4
     cap_num_heads: int = 8
     cap_softmax_scale: float = 5.0
+    fm_target: Literal["teacher", "labels"] = "teacher"
+    fm_min_zoom: float = 0.5
+    fm_cutmix_probability: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.method not in {"vanilla", "adaptive", "sard", "logit_feature"}:
+        if self.method not in {"vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"}:
             raise ValueError(
-                "distillation method must be 'vanilla', 'adaptive', 'sard' or 'logit_feature'"
+                "distillation method must be 'vanilla', 'adaptive', 'sard', "
+                "'logit_feature' or 'vanilla_fm'"
             )
         if self.spatial_stride <= 0:
             raise ValueError("distillation spatial_stride must be positive")
@@ -248,6 +252,15 @@ class DistillationConfig:
             raise ValueError("vanilla_temperature must be positive")
         if self.method == "vanilla" and self.vanilla_weight == 0:
             raise ValueError("vanilla distillation requires vanilla_weight > 0")
+        if self.method == "vanilla_fm":
+            if self.fm_target not in {"teacher", "labels"}:
+                raise ValueError("fm_target must be 'teacher' or 'labels'")
+            if not 0 < self.fm_min_zoom <= 1:
+                raise ValueError("fm_min_zoom must be in (0, 1]")
+            if not 0 <= self.fm_cutmix_probability <= 1:
+                raise ValueError("fm_cutmix_probability must be in [0, 1]")
+            if self.fm_target == "teacher" and self.vanilla_weight == 0:
+                raise ValueError("vanilla_fm with fm_target 'teacher' requires vanilla_weight > 0")
         if self.method == "logit_feature":
             if min(
                 self.feature_spatial_stride,
@@ -404,7 +417,8 @@ def _load_distillation_config(value: Any) -> DistillationConfig | None:
             raw.pop(key, None)
     elif raw.get("method") == "bpkd":
         raise ValueError(
-            "distillation method must be 'vanilla', 'adaptive', 'sard' or 'logit_feature'"
+            "distillation method must be 'vanilla', 'adaptive', 'sard', "
+            "'logit_feature' or 'vanilla_fm'"
         )
     _reject_unknown_fields(
         raw, {f.name for f in fields(DistillationConfig)}, "distillation"
@@ -491,6 +505,7 @@ _LOGIT_FEATURE_FIELDS = (
     "feature_weight", "feature_spatial_stride", "feature_projector", "feature_loss",
     "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
 )
+_FUNCTION_MATCHING_FIELDS = ("fm_target", "fm_min_zoom", "fm_cutmix_probability")
 
 
 def resolved_config(config: BaselineConfig) -> dict[str, Any]:
@@ -500,6 +515,10 @@ def resolved_config(config: BaselineConfig) -> dict[str, Any]:
     # Keep resolved configs of the other methods identical to before logit_feature.
     if distillation is not None and distillation["method"] != "logit_feature":
         for key in _LOGIT_FEATURE_FIELDS:
+            distillation.pop(key)
+    # Likewise keep them identical to before vanilla_fm.
+    if distillation is not None and distillation["method"] != "vanilla_fm":
+        for key in _FUNCTION_MATCHING_FIELDS:
             distillation.pop(key)
     return values
 

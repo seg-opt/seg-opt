@@ -20,6 +20,7 @@ from src.data.processors import SegmentationImageProcessor
 from src.data.transforms import EvalSegmentationTransform
 from src.distillation.adaptive import AdaptiveClassWeights
 from src.distillation.feature_kd import LogitFeatureKDLoss
+from src.distillation.function_matching import mixed_view
 from src.distillation.kd import DistillationLossResult
 from src.distillation.sard import capture_features
 from src.train.metrics import SegmentationMetrics
@@ -374,6 +375,9 @@ class DistillationModule(BaselineModule):
         trimap_kernel_size: int | None = None,
         total_steps: int | None = None,
         class_weighting: AdaptiveClassWeights | None = None,
+        fm_target: str | None = None,
+        fm_min_zoom: float = 0.5,
+        fm_cutmix_probability: float = 1.0,
     ) -> None:
         super().__init__(
             model,
@@ -390,6 +394,9 @@ class DistillationModule(BaselineModule):
         )
         self.teacher = teacher
         self.distillation_loss = distillation_loss
+        self.fm_target = fm_target
+        self.fm_min_zoom = fm_min_zoom
+        self.fm_cutmix_probability = fm_cutmix_probability
         self.teacher.requires_grad_(False)
         self.teacher.eval()
         self.save_hyperparameters(
@@ -435,7 +442,10 @@ class DistillationModule(BaselineModule):
         del batch_idx
         images = batch["pixel_values"]
         labels = batch["labels"]
-        if getattr(self.distillation_loss, "requires_features", False):
+        if self.fm_target is not None:
+            task_loss, scores = self._training_loss_and_scores(images, labels)
+            result = self._function_matching(images, labels)
+        elif getattr(self.distillation_loss, "requires_features", False):
             task_loss, scores, result = self._feature_distillation(images, labels)
         else:
             task_loss, scores = self._training_loss_and_scores(images, labels)
@@ -470,6 +480,34 @@ class DistillationModule(BaselineModule):
                 batch_size=images.shape[0],
             )
         return loss
+
+    def _function_matching(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> DistillationLossResult:
+        with torch.no_grad():
+            images, labels = mixed_view(
+                images,
+                labels,
+                min_zoom=self.fm_min_zoom,
+                cutmix_probability=self.fm_cutmix_probability,
+                ignore_index=self.hparams.ignore_index,
+            )
+        if self.fm_target == "labels":
+            fm_task_loss, _ = self._training_loss_and_scores(images, labels)
+            return DistillationLossResult(
+                total=fm_task_loss, components={"fm_task_loss": fm_task_loss}
+            )
+        scores = self.model(images)
+        self.teacher.eval()
+        with torch.no_grad():
+            teacher_scores = self.teacher(images)
+        return self.distillation_loss(
+            self._distillation_logits(self.model, scores),
+            self._distillation_logits(self.teacher, teacher_scores),
+            labels,
+        )
 
     def _feature_distillation(
         self,

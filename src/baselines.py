@@ -125,6 +125,13 @@ def build_baseline(
     }
     if config.distillation is not None and include_distillation:
         teacher = load_distillation_teacher(config)
+        fm_args = {}
+        if config.distillation.method == "vanilla_fm":
+            fm_args = {
+                "fm_target": config.distillation.fm_target,
+                "fm_min_zoom": config.distillation.fm_min_zoom,
+                "fm_cutmix_probability": config.distillation.fm_cutmix_probability,
+            }
         module: BaselineModule = DistillationModule(
             model,
             criterion,
@@ -139,6 +146,7 @@ def build_baseline(
                 image_size=(config.data.image_height, config.data.image_width),
             ),
             **module_args,
+            **fm_args,
         )
     else:
         module = BaselineModule(model, criterion, **module_args)

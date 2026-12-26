@@ -6,7 +6,8 @@ import torch
 import yaml
 from torch import nn
 
-from src.baselines import load_distillation_teacher
+from src.baselines import build_distillation_loss, load_distillation_teacher
+from src.distillation.kd import PixelWiseKDLoss
 from src.utils.artifacts import parameter_counts, sha256_file, to_builtin, write_json
 from src.utils.utils import (
     BASELINE_NAMES,
@@ -220,6 +221,7 @@ LOGIT_FEATURE_FIELDS = {
     "feature_weight", "feature_spatial_stride", "feature_projector", "feature_loss",
     "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
 }
+FUNCTION_MATCHING_FIELDS = {"fm_target", "fm_min_zoom", "fm_cutmix_probability"}
 
 
 @pytest.mark.parametrize("method", ["vanilla", "sard"])
@@ -238,6 +240,7 @@ def test_legacy_distillation_config_drops_inactive_fields(tmp_path, method):
     }
     assert legacy_fields.keys().isdisjoint(raw["distillation"])
     assert LOGIT_FEATURE_FIELDS.isdisjoint(raw["distillation"])
+    assert FUNCTION_MATCHING_FIELDS.isdisjoint(raw["distillation"])
     raw["distillation"].update(legacy_fields)
     config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
 
@@ -541,6 +544,7 @@ def test_logit_feature_hydra_preset_round_trip(tmp_path):
         "cap_num_heads": 8,
         "cap_softmax_scale": 5.0,
     }.items()
+    assert FUNCTION_MATCHING_FIELDS.isdisjoint(settings)
 
     config_path = tmp_path / "logit_feature.yaml"
     write_resolved_config(config, config_path)
@@ -566,3 +570,51 @@ def test_logit_feature_config_validation(overrides, message):
     DistillationConfig(method="logit_feature", teacher=teacher, feature_weight=0)
     with pytest.raises(ValueError, match=message):
         DistillationConfig(method="logit_feature", teacher=teacher, **overrides)
+
+
+@pytest.mark.parametrize("fm_target", ["teacher", "labels"])
+def test_vanilla_fm_hydra_preset_round_trip(fm_target, tmp_path):
+    config = load_hydra_config(
+        tmp_path, "dataset=cityscapes", "method=vanilla_fm",
+        "teacher=cityscapes_dinov3_upernet", "student=segformer_b0",
+        f"distillation.fm_target={fm_target}",
+    )
+    settings = resolved_config(config)["distillation"]
+    assert settings.items() >= {
+        "method": "vanilla_fm",
+        "spatial_stride": 8,
+        "vanilla_weight": 1.0,
+        "vanilla_temperature": 1.0,
+        "fm_target": fm_target,
+        "fm_min_zoom": 0.5,
+        "fm_cutmix_probability": 1.0,
+    }.items()
+    assert LOGIT_FEATURE_FIELDS.isdisjoint(settings)
+
+    config_path = tmp_path / "vanilla_fm.yaml"
+    write_resolved_config(config, config_path)
+    assert load_config(config_path) == config
+
+    loss = build_distillation_loss(config.distillation, num_classes=19, ignore_index=255)
+    assert isinstance(loss, PixelWiseKDLoss)
+    assert (loss.weight, loss.temperature, loss.spatial_stride) == (1.0, 1.0, 8)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"fm_target": "student"}, "fm_target"),
+        ({"fm_min_zoom": 0}, "fm_min_zoom"),
+        ({"fm_min_zoom": 1.5}, "fm_min_zoom"),
+        ({"fm_cutmix_probability": -0.1}, "fm_cutmix_probability"),
+        ({"fm_cutmix_probability": 1.1}, "fm_cutmix_probability"),
+        ({"vanilla_weight": 0}, "vanilla_weight"),
+    ],
+)
+def test_vanilla_fm_config_validation(overrides, message):
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    DistillationConfig(method="vanilla_fm", teacher=teacher, fm_min_zoom=1, fm_cutmix_probability=0)
+    DistillationConfig(method="vanilla_fm", teacher=teacher, fm_target="labels", vanilla_weight=0)
+    DistillationConfig(method="vanilla", teacher=teacher, fm_target="student", fm_min_zoom=0)
+    with pytest.raises(ValueError, match=message):
+        DistillationConfig(method="vanilla_fm", teacher=teacher, **overrides)
