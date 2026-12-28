@@ -240,6 +240,7 @@ class DistillationConfig:
     fm_target: Literal["teacher", "labels"] | None = None
     fm_min_zoom: float = 0.5
     fm_cutmix_probability: float = 1.0
+    task_weight: float = 1.0
 
     def __post_init__(self) -> None:
         if self.method not in {"vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"}:
@@ -247,6 +248,8 @@ class DistillationConfig:
                 "distillation method must be 'vanilla', 'adaptive', 'sard', "
                 "'logit_feature' or 'vanilla_fm'"
             )
+        if not self.task_weight >= 0:  # also rejects NaN
+            raise ValueError("task_weight must be a non-negative number")
         if self.spatial_stride <= 0:
             raise ValueError("distillation spatial_stride must be positive")
         if self.vanilla_weight < 0:
@@ -532,6 +535,9 @@ def resolved_config(config: BaselineConfig) -> dict[str, Any]:
     ):
         for key in _FUNCTION_MATCHING_FIELDS:
             distillation.pop(key)
+    # And identical to before task_weight when the task loss is unweighted.
+    if distillation is not None and distillation["task_weight"] == 1.0:
+        distillation.pop("task_weight")
     return values
 
 

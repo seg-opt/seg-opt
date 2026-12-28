@@ -401,3 +401,55 @@ def test_feature_function_matching_distills_only_on_the_mixed_view(method):
     task_loss = SegmentationLoss(4)(student.projection(batch["pixel_values"]), batch["labels"])
     task_grad = torch.autograd.grad(task_loss, student.projection.weight)[0]
     assert not torch.allclose(student.projection.weight.grad, task_grad)
+
+
+def task_weight_module(path, **task_weight):
+    student = TinyFeatureSegmentationModel(4)
+    teacher = TinyFeatureSegmentationModel(4)
+    if path == "feature":
+        distillation_loss = build_distillation_loss(
+            logit_feature_config(feature_weight=0.1), num_classes=4, ignore_index=255,
+            student=student, teacher=teacher, image_size=(8, 8),
+        )
+    else:
+        distillation_loss = PixelWiseKDLoss(num_classes=4, spatial_stride=1)
+    return DistillationModule(
+        student, SegmentationLoss(4), teacher=teacher, distillation_loss=distillation_loss,
+        head_learning_rate=1e-3, class_names=["background", "sky", "small_rock", "large_rock"],
+        fm_target="teacher" if path == "function_matching" else None,
+        **task_weight,
+    )
+
+
+@pytest.mark.parametrize("path", ["logit", "feature", "function_matching"])
+@pytest.mark.parametrize("task_weight", [None, 0.0, 0.5])
+def test_task_weight_scales_only_the_task_loss(path, task_weight):
+    kwargs = {} if task_weight is None else {"task_weight": task_weight}
+    module = task_weight_module(path, **kwargs)
+    weight = 1.0 if task_weight is None else task_weight
+    assert module.hparams.task_weight == weight
+    outputs = []
+    module.distillation_loss.register_forward_hook(
+        lambda loss, args, output: outputs.append(output.total)
+    )
+    logs = {}
+    module.log = lambda name, value, **kwargs: logs.update({name: value})
+    module.train()
+
+    loss = module.training_step(make_batch(), batch_idx=0)
+
+    assert len(outputs) == 1
+    weight_param = module.model.projection.weight
+    distillation_grad = torch.autograd.grad(outputs[0], weight_param, retain_graph=True)[0]
+    loss.backward()
+    assert logs["train/task_loss"].item() > 0
+    assert logs["train/distillation_loss"].item() > 0
+    torch.testing.assert_close(logs["train/loss"], loss)
+    torch.testing.assert_close(
+        loss, weight * logs["train/task_loss"] + logs["train/distillation_loss"]
+    )
+    if weight == 0:
+        assert torch.equal(loss, outputs[0])
+        torch.testing.assert_close(weight_param.grad, distillation_grad)
+    else:
+        assert not torch.allclose(weight_param.grad, distillation_grad)

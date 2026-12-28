@@ -681,3 +681,47 @@ def test_build_baseline_wires_function_matching_into_feature_methods(method, tmp
 def test_vanilla_fm_defaults_to_teacher_target():
     teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
     assert DistillationConfig(method="vanilla_fm", teacher=teacher).fm_target == "teacher"
+
+
+@pytest.mark.parametrize("method", ["vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"])
+def test_task_weight_config_validation(method):
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    assert DistillationConfig(method=method, teacher=teacher).task_weight == 1.0
+    DistillationConfig(method=method, teacher=teacher, task_weight=0.0)
+    for value in (-0.1, float("nan")):
+        with pytest.raises(ValueError, match="task_weight must be a non-negative number"):
+            DistillationConfig(method=method, teacher=teacher, task_weight=value)
+
+
+TASK_WEIGHT_OVERRIDES = (
+    "dataset=cityscapes", "method=vanilla", "teacher=cityscapes_dinov3_upernet",
+    "student=segformer_b0",
+)
+
+
+def test_task_weight_hydra_override_round_trip(tmp_path):
+    plain = load_hydra_config(tmp_path, *TASK_WEIGHT_OVERRIDES)
+    config = load_hydra_config(tmp_path, *TASK_WEIGHT_OVERRIDES, "+distillation.task_weight=0.0")
+
+    assert "task_weight" not in resolved_config(plain)["distillation"]
+    assert resolved_config(config)["distillation"]["task_weight"] == 0.0
+    assert config.distillation == replace(
+        plain.distillation, teacher=config.distillation.teacher, task_weight=0.0
+    )
+    config_path = tmp_path / "task_weight.yaml"
+    write_resolved_config(config, config_path)
+    assert load_config(config_path) == config
+
+
+def test_build_baseline_wires_task_weight(tmp_path, monkeypatch):
+    dataset = SimpleNamespace(split_manifest=None)
+    monkeypatch.setattr("src.baselines.load_datasets", lambda *a, **k: (dataset,) * 3)
+    monkeypatch.setattr("src.baselines.make_dataloaders", lambda *a, **k: (None,) * 3)
+    monkeypatch.setattr("src.baselines.load_model", lambda *a, **k: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.load_distillation_teacher", lambda c: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.build_distillation_loss", lambda *a, **k: nn.Identity())
+    plain = load_hydra_config(tmp_path, *TASK_WEIGHT_OVERRIDES)
+    config = replace(plain, distillation=replace(plain.distillation, task_weight=0.0))
+
+    assert build_baseline(config).module.task_weight == 0.0
+    assert build_baseline(plain).module.task_weight == 1.0

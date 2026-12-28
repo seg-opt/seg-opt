@@ -135,6 +135,10 @@ def build_baseline(
                 "fm_min_zoom": config.distillation.fm_min_zoom,
                 "fm_cutmix_probability": config.distillation.fm_cutmix_probability,
             }
+        # Passed only when set so existing runs keep their module arguments.
+        task_args = {}
+        if config.distillation.task_weight != 1.0:
+            task_args = {"task_weight": config.distillation.task_weight}
         module: BaselineModule = DistillationModule(
             model,
             criterion,
@@ -150,6 +154,7 @@ def build_baseline(
             ),
             **module_args,
             **fm_args,
+            **task_args,
         )
     else:
         module = BaselineModule(model, criterion, **module_args)

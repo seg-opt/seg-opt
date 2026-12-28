@@ -378,6 +378,7 @@ class DistillationModule(BaselineModule):
         fm_target: str | None = None,
         fm_min_zoom: float = 0.5,
         fm_cutmix_probability: float = 1.0,
+        task_weight: float = 1.0,
     ) -> None:
         super().__init__(
             model,
@@ -397,6 +398,7 @@ class DistillationModule(BaselineModule):
         self.fm_target = fm_target
         self.fm_min_zoom = fm_min_zoom
         self.fm_cutmix_probability = fm_cutmix_probability
+        self.task_weight = task_weight
         self.teacher.requires_grad_(False)
         self.teacher.eval()
         self.save_hyperparameters(
@@ -460,7 +462,7 @@ class DistillationModule(BaselineModule):
                 self._distillation_logits(self.teacher, teacher_scores),
                 labels,
             )
-        loss = task_loss + result.total
+        loss = self.task_weight * task_loss + result.total
         self.metrics.update("train", scores.detach().argmax(dim=1), labels)
         self._log_loss("train", loss, batch_size=images.shape[0], on_step=True)
         self._log_training_component(
