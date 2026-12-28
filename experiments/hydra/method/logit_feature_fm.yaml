@@ -1,0 +1,16 @@
+# @package distillation
+
+method: logit_feature
+spatial_stride: 8
+vanilla_weight: 1.0
+vanilla_temperature: 1.0
+feature_weight: 1.0
+feature_spatial_stride: 16
+feature_projector: linear
+feature_loss: cosine
+feature_conv_depth: 4
+cap_num_heads: 8
+cap_softmax_scale: 5.0
+fm_target: teacher
+fm_min_zoom: 0.5
+fm_cutmix_probability: 1.0

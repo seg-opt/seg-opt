@@ -1,12 +1,13 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 import yaml
 from torch import nn
 
-from src.baselines import build_distillation_loss, load_distillation_teacher
+from src.baselines import build_baseline, build_distillation_loss, load_distillation_teacher
 from src.distillation.kd import PixelWiseKDLoss
 from src.utils.artifacts import parameter_counts, sha256_file, to_builtin, write_json
 from src.utils.utils import (
@@ -618,3 +619,65 @@ def test_vanilla_fm_config_validation(overrides, message):
     DistillationConfig(method="vanilla", teacher=teacher, fm_target="student", fm_min_zoom=0)
     with pytest.raises(ValueError, match=message):
         DistillationConfig(method="vanilla_fm", teacher=teacher, **overrides)
+
+
+FM_FEATURE_OVERRIDES = (
+    "dataset=cityscapes", "teacher=cityscapes_dinov3_upernet", "student=segformer_b0",
+)
+
+
+@pytest.mark.parametrize("method", ["logit_feature", "sard"])
+def test_feature_function_matching_presets_round_trip(method, tmp_path):
+    plain = load_hydra_config(tmp_path, f"method={method}", *FM_FEATURE_OVERRIDES)
+    config = load_hydra_config(tmp_path, f"method={method}_fm", *FM_FEATURE_OVERRIDES)
+
+    settings = resolved_config(config)["distillation"]
+    assert settings.items() >= {
+        "method": method, "fm_target": "teacher", "fm_min_zoom": 0.5,
+        "fm_cutmix_probability": 1.0,
+    }.items()
+    assert config.distillation == replace(
+        plain.distillation, teacher=config.distillation.teacher,
+        fm_target="teacher", fm_min_zoom=0.5, fm_cutmix_probability=1.0,
+    )
+    assert plain.distillation.fm_target is None
+    assert FUNCTION_MATCHING_FIELDS.isdisjoint(resolved_config(plain)["distillation"])
+    config_path = tmp_path / f"{method}_fm.yaml"
+    write_resolved_config(config, config_path)
+    assert load_config(config_path) == config
+
+
+@pytest.mark.parametrize("method", ["logit_feature", "sard"])
+def test_feature_function_matching_config_validation(method):
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    with pytest.raises(ValueError, match="fm_target must be 'teacher' or null"):
+        DistillationConfig(method=method, teacher=teacher, fm_target="labels")
+    with pytest.raises(ValueError, match="fm_min_zoom"):
+        DistillationConfig(method=method, teacher=teacher, fm_target="teacher", fm_min_zoom=0)
+    DistillationConfig(method=method, teacher=teacher, fm_min_zoom=0)
+
+
+@pytest.mark.parametrize("method", ["logit_feature", "sard"])
+def test_build_baseline_wires_function_matching_into_feature_methods(method, tmp_path, monkeypatch):
+    dataset = SimpleNamespace(split_manifest=None)
+    monkeypatch.setattr("src.baselines.load_datasets", lambda *a, **k: (dataset,) * 3)
+    monkeypatch.setattr("src.baselines.make_dataloaders", lambda *a, **k: (None,) * 3)
+    monkeypatch.setattr("src.baselines.load_model", lambda *a, **k: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.load_distillation_teacher", lambda c: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.build_distillation_loss", lambda *a, **k: nn.Identity())
+    config = load_hydra_config(tmp_path, f"method={method}_fm", *FM_FEATURE_OVERRIDES)
+    config = replace(config, distillation=replace(
+        config.distillation, fm_min_zoom=0.75, fm_cutmix_probability=0.25,
+    ))
+    plain = load_hydra_config(tmp_path, f"method={method}", *FM_FEATURE_OVERRIDES)
+
+    module = build_baseline(config).module
+    assert (module.fm_target, module.fm_min_zoom, module.fm_cutmix_probability) == (
+        "teacher", 0.75, 0.25,
+    )
+    assert build_baseline(plain).module.fm_target is None
+
+
+def test_vanilla_fm_defaults_to_teacher_target():
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    assert DistillationConfig(method="vanilla_fm", teacher=teacher).fm_target == "teacher"

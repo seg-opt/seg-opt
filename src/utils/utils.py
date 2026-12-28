@@ -207,6 +207,9 @@ class TeacherConfig:
             raise ValueError("teacher checkpoint_path cannot be empty")
 
 
+_FUNCTION_MATCHING_METHODS = ("vanilla_fm", "logit_feature", "sard")
+
+
 @dataclass(frozen=True)
 class DistillationConfig:
     """Validated settings for vanilla (optionally FM), adaptive, SARD, and logit+feature KD."""
@@ -234,7 +237,7 @@ class DistillationConfig:
     feature_conv_depth: int = 4
     cap_num_heads: int = 8
     cap_softmax_scale: float = 5.0
-    fm_target: Literal["teacher", "labels"] = "teacher"
+    fm_target: Literal["teacher", "labels"] | None = None
     fm_min_zoom: float = 0.5
     fm_cutmix_probability: float = 1.0
 
@@ -253,14 +256,20 @@ class DistillationConfig:
         if self.method == "vanilla" and self.vanilla_weight == 0:
             raise ValueError("vanilla distillation requires vanilla_weight > 0")
         if self.method == "vanilla_fm":
+            if self.fm_target is None:
+                # vanilla_fm always matches; logit_feature and sard default to off.
+                object.__setattr__(self, "fm_target", "teacher")
             if self.fm_target not in {"teacher", "labels"}:
                 raise ValueError("fm_target must be 'teacher' or 'labels'")
+            if self.fm_target == "teacher" and self.vanilla_weight == 0:
+                raise ValueError("vanilla_fm with fm_target 'teacher' requires vanilla_weight > 0")
+        if self.method in {"logit_feature", "sard"} and self.fm_target not in {None, "teacher"}:
+            raise ValueError("fm_target must be 'teacher' or null for logit_feature and sard")
+        if self.method in _FUNCTION_MATCHING_METHODS and self.fm_target is not None:
             if not 0 < self.fm_min_zoom <= 1:
                 raise ValueError("fm_min_zoom must be in (0, 1]")
             if not 0 <= self.fm_cutmix_probability <= 1:
                 raise ValueError("fm_cutmix_probability must be in [0, 1]")
-            if self.fm_target == "teacher" and self.vanilla_weight == 0:
-                raise ValueError("vanilla_fm with fm_target 'teacher' requires vanilla_weight > 0")
         if self.method == "logit_feature":
             if min(
                 self.feature_spatial_stride,
@@ -516,8 +525,11 @@ def resolved_config(config: BaselineConfig) -> dict[str, Any]:
     if distillation is not None and distillation["method"] != "logit_feature":
         for key in _LOGIT_FEATURE_FIELDS:
             distillation.pop(key)
-    # Likewise keep them identical to before vanilla_fm.
-    if distillation is not None and distillation["method"] != "vanilla_fm":
+    # Likewise keep them identical to before function matching.
+    if distillation is not None and (
+        distillation["method"] not in _FUNCTION_MATCHING_METHODS
+        or distillation["fm_target"] is None
+    ):
         for key in _FUNCTION_MATCHING_FIELDS:
             distillation.pop(key)
     return values

@@ -499,6 +499,11 @@ class DistillationModule(BaselineModule):
             return DistillationLossResult(
                 total=fm_task_loss, components={"fm_task_loss": fm_task_loss}
             )
+        if getattr(self.distillation_loss, "requires_features", False):
+            # Ground-truth supervision stays on the clean batch, so the task
+            # loss computed on the mixed view is discarded.
+            _, _, result = self._feature_distillation(images, labels)
+            return result
         scores = self.model(images)
         self.teacher.eval()
         with torch.no_grad():

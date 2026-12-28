@@ -333,3 +333,71 @@ def test_function_matching_labels_control_never_calls_the_teacher():
     torch.testing.assert_close(
         logs["train/loss"], logs["train/task_loss"] + logs["train/distillation_loss"]
     )
+
+
+class RecordingFeatureModel(RecordingSegmentationModel, TinyFeatureSegmentationModel):
+    pass
+
+
+def feature_function_matching_module(method):
+    student = RecordingFeatureModel(4)
+    teacher = RecordingFeatureModel(4)
+    config = DistillationConfig(
+        method=method,
+        teacher=TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt"),
+        spatial_stride=1,
+        feature_weight=0.1,
+        feature_spatial_stride=2,
+        sard_projection_channels=8,
+        sard_denoiser_hidden_channels=8,
+    )
+    distillation_loss = build_distillation_loss(
+        config, num_classes=4, ignore_index=255, student=student, teacher=teacher,
+        image_size=(8, 8),
+    )
+    # Both feature losses take the labels as their last positional argument.
+    distillation_loss.register_forward_pre_hook(
+        lambda loss, args: setattr(loss, "labels", args[-1])
+    )
+    return DistillationModule(
+        student,
+        RecordingCriterion(4),
+        teacher=teacher,
+        distillation_loss=distillation_loss,
+        head_learning_rate=1e-3,
+        class_names=["background", "sky", "small_rock", "large_rock"],
+        fm_target="teacher",
+    )
+
+
+@pytest.mark.parametrize("method", ["logit_feature", "sard"])
+def test_feature_function_matching_distills_only_on_the_mixed_view(method):
+    module = feature_function_matching_module(method)
+    assert module.distillation_loss.requires_features
+
+    batch, mixed_images, mixed_labels, loss, logs = run_function_matching_step(module)
+
+    assert torch.isfinite(loss)
+    student, teacher = module.model, module.teacher
+    assert len(student.inputs) == 2
+    assert torch.equal(student.inputs[0], batch["pixel_values"])
+    assert torch.equal(student.inputs[1], mixed_images)
+    assert len(teacher.inputs) == 1
+    assert torch.equal(teacher.inputs[0], mixed_images)
+    assert torch.equal(module.distillation_loss.labels, mixed_labels)
+    # The feature pass also evaluates the criterion on the mixed view; that
+    # task loss is discarded, so the logged total is clean task + distillation.
+    assert len(module.criterion.labels) == 2
+    assert torch.equal(module.criterion.labels[0], batch["labels"])
+    assert torch.equal(module.criterion.labels[1], mixed_labels)
+    torch.testing.assert_close(
+        logs["train/loss"], logs["train/task_loss"] + logs["train/distillation_loss"]
+    )
+    assert logs["train/distillation_loss"].item() > 0
+    assert student.projection.weight.grad is not None
+    assert teacher.projection.weight.grad is None
+    assert not teacher.training
+    # A detached distillation term would leave only the clean task gradient.
+    task_loss = SegmentationLoss(4)(student.projection(batch["pixel_values"]), batch["labels"])
+    task_grad = torch.autograd.grad(task_loss, student.projection.weight)[0]
+    assert not torch.allclose(student.projection.weight.grad, task_grad)

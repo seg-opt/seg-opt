@@ -126,7 +126,10 @@ def build_baseline(
     if config.distillation is not None and include_distillation:
         teacher = load_distillation_teacher(config)
         fm_args = {}
-        if config.distillation.method == "vanilla_fm":
+        if (
+            config.distillation.method in ("vanilla_fm", "logit_feature", "sard")
+            and config.distillation.fm_target is not None
+        ):
             fm_args = {
                 "fm_target": config.distillation.fm_target,
                 "fm_min_zoom": config.distillation.fm_min_zoom,
