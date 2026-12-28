@@ -122,6 +122,13 @@ class DINOv3UperNetSegmenter(SemanticSegmenter):
         """Fused UPerNet features at stride 4, before the classifier."""
         return FeatureTap(self.head.classifier, self.head.channels, use_input=True)
 
+    def encoder_feature_taps(self) -> list[FeatureTap]:
+        """Normalized stride-16 token grids of each pyramid level, before resampling."""
+        return [
+            FeatureTap(resample, self.hidden_size, use_input=True)
+            for resample in self.resample
+        ]
+
     def _pyramid(self, pixel_values: torch.Tensor) -> list[torch.Tensor]:
         batch_size = pixel_values.shape[0]
         grid_size = (

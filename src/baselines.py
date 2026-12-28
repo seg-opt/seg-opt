@@ -20,6 +20,12 @@ from src.distillation.adaptive import (
     ClassAdaptiveKDLoss,
     class_weights_from_frequency,
 )
+from src.distillation.encoder_kd import (
+    ENCODER_LEVELS,
+    STUDENT_STRIDES,
+    EncoderFeatureKDLoss,
+    make_projector,
+)
 from src.distillation.feature_kd import (
     AttentionProjector,
     ConvProjector,
@@ -127,7 +133,7 @@ def build_baseline(
         teacher = load_distillation_teacher(config)
         fm_args = {}
         if (
-            config.distillation.method in ("vanilla_fm", "logit_feature", "sard")
+            config.distillation.method in ("vanilla_fm", "logit_feature", "sard", "encoder_kd")
             and config.distillation.fm_target is not None
         ):
             fm_args = {
@@ -266,7 +272,9 @@ def build_distillation_loss(
     teacher: SemanticSegmenter | None = None,
     class_weighting: AdaptiveClassWeights | None = None,
     image_size: tuple[int, int] | None = None,
-) -> PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss | LogitFeatureKDLoss:
+) -> (
+    PixelWiseKDLoss | ClassAdaptiveKDLoss | SARDLoss | LogitFeatureKDLoss | EncoderFeatureKDLoss
+):
     if config.method == "adaptive":
         if class_weighting is None or class_weighting.num_classes != num_classes:
             raise ValueError("adaptive KD needs class weights for the configured classes")
@@ -302,6 +310,8 @@ def build_distillation_loss(
         spatial_stride=config.spatial_stride,
         ignore_index=ignore_index,
     )
+    if config.method == "encoder_kd":
+        return _encoder_kd_loss(config, logit_loss, student, teacher, image_size)
     if config.method != "logit_feature" or not config.feature_weight:
         return logit_loss
     if student is None or teacher is None or image_size is None:
@@ -333,6 +343,46 @@ def build_distillation_loss(
         feature_weight=config.feature_weight,
         feature_spatial_stride=stride,
         feature_loss=config.feature_loss,
+    )
+
+
+def _encoder_kd_loss(
+    config: DistillationConfig,
+    logit_loss: PixelWiseKDLoss,
+    student: SemanticSegmenter | None,
+    teacher: SemanticSegmenter | None,
+    image_size: tuple[int, int] | None,
+) -> EncoderFeatureKDLoss:
+    if image_size is None:
+        raise ValueError("encoder_kd needs the image size to build its projectors")
+    for role, model in (("student", student), ("teacher", teacher)):
+        if not callable(getattr(model, "encoder_feature_taps", None)):
+            raise ValueError(
+                f"encoder_kd needs a {role} that implements encoder_feature_taps, "
+                f"got {type(model).__name__}"
+            )
+    student_taps, teacher_taps = student.encoder_feature_taps(), teacher.encoder_feature_taps()
+
+    def projectors() -> list:
+        return [
+            make_projector(
+                config.encoder_projector,
+                student_taps[level].channels,
+                teacher_taps[level].channels,
+                (image_size[0] // stride, image_size[1] // stride),
+                conv_depth=config.feature_conv_depth,
+                num_heads=config.cap_num_heads,
+                softmax_scale=config.cap_softmax_scale,
+            )
+            for level, stride in zip(ENCODER_LEVELS, STUDENT_STRIDES, strict=True)
+        ]
+
+    return EncoderFeatureKDLoss(
+        logit_loss,
+        projectors(),
+        projectors() if config.encoder_dfm else None,
+        feature_weight=config.feature_weight,
+        dfm_beta=config.encoder_dfm_beta,
     )
 
 

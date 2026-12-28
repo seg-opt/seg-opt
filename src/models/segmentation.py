@@ -14,11 +14,13 @@ class FeatureTap:
 
     ``use_input`` selects the module's first positional input instead of its
     output, which lets a tap sit on the input of a final classifier.
+    ``index`` then selects one element when that value is a tuple.
     """
 
     module: nn.Module
     channels: int
     use_input: bool
+    index: int | None = None
 
 
 class SemanticSegmenter(nn.Module):
@@ -239,6 +241,13 @@ class SegFormerSegmenter(SemanticSegmenter):
             self.model.config.decoder_hidden_size,
             use_input=True,
         )
+
+    def encoder_feature_taps(self) -> list[FeatureTap]:
+        """The four MiT stage outputs (strides 4-32), which the decode head receives as a tuple."""
+        return [
+            FeatureTap(self.model.decode_head, channels, use_input=True, index=index)
+            for index, channels in enumerate(self.model.config.hidden_sizes)
+        ]
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         output_size = pixel_values.shape[-2:]

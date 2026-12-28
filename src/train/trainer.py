@@ -19,6 +19,7 @@ from src.data.dataset import _decode_lusnar_pair
 from src.data.processors import SegmentationImageProcessor
 from src.data.transforms import EvalSegmentationTransform
 from src.distillation.adaptive import AdaptiveClassWeights
+from src.distillation.encoder_kd import capture_encoder_features
 from src.distillation.feature_kd import LogitFeatureKDLoss
 from src.distillation.function_matching import mixed_view
 from src.distillation.kd import DistillationLossResult
@@ -447,6 +448,8 @@ class DistillationModule(BaselineModule):
         if self.fm_target is not None:
             task_loss, scores = self._training_loss_and_scores(images, labels)
             result = self._function_matching(images, labels)
+        elif getattr(self.distillation_loss, "requires_encoder_features", False):
+            task_loss, scores, result = self._encoder_distillation(images, labels)
         elif getattr(self.distillation_loss, "requires_features", False):
             task_loss, scores, result = self._feature_distillation(images, labels)
         else:
@@ -501,6 +504,10 @@ class DistillationModule(BaselineModule):
             return DistillationLossResult(
                 total=fm_task_loss, components={"fm_task_loss": fm_task_loss}
             )
+        if getattr(self.distillation_loss, "requires_encoder_features", False):
+            # As below: the mixed-view task loss is discarded.
+            _, _, result = self._encoder_distillation(images, labels)
+            return result
         if getattr(self.distillation_loss, "requires_features", False):
             # Ground-truth supervision stays on the clean batch, so the task
             # loss computed on the mixed view is discarded.
@@ -546,6 +553,28 @@ class DistillationModule(BaselineModule):
             student_features.value,
             teacher_features.value,
             labels,
+        )
+        return task_loss, scores, result
+
+    def _encoder_distillation(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, DistillationLossResult]:
+        with capture_encoder_features(self.model) as student_features:
+            task_loss, scores = self._loss_and_scores(images, labels)
+        self.teacher.eval()
+        with torch.no_grad(), capture_encoder_features(self.teacher) as teacher_features:
+            teacher_scores = self.teacher(images)
+        if any(value is None for value in student_features + teacher_features):
+            raise RuntimeError("encoder feature tap did not fire during the forward pass")
+        student_logits, teacher_logits = scores, teacher_scores
+        # A disabled logit term ignores its inputs, so skip the conversion.
+        if self.distillation_loss.logit_loss.enabled:
+            student_logits = self._distillation_logits(self.model, scores)
+            teacher_logits = self._distillation_logits(self.teacher, teacher_scores)
+        result = self.distillation_loss(
+            student_logits, teacher_logits, student_features, teacher_features, labels,
         )
         return task_loss, scores, result
 

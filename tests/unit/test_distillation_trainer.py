@@ -453,3 +453,95 @@ def test_task_weight_scales_only_the_task_loss(path, task_weight):
         torch.testing.assert_close(weight_param.grad, distillation_grad)
     else:
         assert not torch.allclose(weight_param.grad, distillation_grad)
+
+
+class RecordingEncoderModel(RecordingSegmentationModel):
+    def encoder_feature_taps(self):
+        tap = FeatureTap(self.projection, self.projection.out_channels, use_input=False)
+        return [tap] * 4
+
+
+def encoder_kd_module(fm_target):
+    student = RecordingEncoderModel(4)
+    teacher = RecordingEncoderModel(4)
+    config = DistillationConfig(
+        method="encoder_kd",
+        teacher=TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt"),
+        spatial_stride=1,
+        encoder_projector="linear",
+    )
+    distillation_loss = build_distillation_loss(
+        config, num_classes=4, ignore_index=255, student=student, teacher=teacher,
+        image_size=(8, 8),
+    )
+    distillation_loss.register_forward_pre_hook(
+        lambda loss, args: setattr(loss, "inputs", args)
+    )
+    return DistillationModule(
+        student,
+        RecordingCriterion(4),
+        teacher=teacher,
+        distillation_loss=distillation_loss,
+        head_learning_rate=1e-3,
+        class_names=["background", "sky", "small_rock", "large_rock"],
+        fm_target=fm_target,
+    )
+
+
+def check_encoder_kd_step(module, student_images, teacher_images, kd_labels, logs):
+    student, teacher = module.model, module.teacher
+    assert len(teacher.inputs) == 1
+    assert torch.equal(teacher.inputs[0], teacher_images)
+    *_, student_features, teacher_features, labels = module.distillation_loss.inputs
+    assert torch.equal(labels, kd_labels)
+    assert all(torch.equal(f, student.projection(student_images)) for f in student_features)
+    assert all(torch.equal(f, teacher.projection(teacher_images)) for f in teacher_features)
+    assert logs["train/distillation_weighted_feature"].item() > 0
+    assert logs["train/distillation_weighted_vanilla"].item() > 0
+    torch.testing.assert_close(
+        logs["train/loss"], logs["train/task_loss"] + logs["train/distillation_loss"]
+    )
+    assert all(p.grad is not None for p in module.distillation_loss.parameters())
+    optimized = {id(p) for group in module._optimizer_groups() for p in group["params"]}
+    assert all(id(p) in optimized for p in module.distillation_loss.parameters())
+    assert student.projection.weight.grad is not None
+    assert teacher.projection.weight.grad is None
+    assert not teacher.training
+    assert not any(key.startswith("distillation_loss.") for key in module.state_dict())
+
+
+def test_encoder_kd_plain_step_distills_on_the_clean_batch():
+    module = encoder_kd_module(None)
+    logs = {}
+    module.log = lambda name, value, **kwargs: logs.update({name: value})
+    module.train()
+    batch = make_batch()
+
+    module.training_step(batch, batch_idx=0).backward()
+
+    assert len(module.model.inputs) == 1
+    assert torch.equal(module.model.inputs[0], batch["pixel_values"])
+    assert len(module.criterion.labels) == 1
+    assert torch.equal(module.criterion.labels[0], batch["labels"])
+    with torch.no_grad():
+        check_encoder_kd_step(
+            module, batch["pixel_values"], batch["pixel_values"], batch["labels"], logs
+        )
+
+
+def test_encoder_kd_function_matching_distills_only_on_the_mixed_view():
+    module = encoder_kd_module("teacher")
+
+    batch, mixed_images, mixed_labels, loss, logs = run_function_matching_step(module)
+
+    assert torch.isfinite(loss)
+    student = module.model
+    assert len(student.inputs) == 2
+    assert torch.equal(student.inputs[0], batch["pixel_values"])
+    assert torch.equal(student.inputs[1], mixed_images)
+    # The mixed-view criterion value is discarded; GT supervision is the clean batch.
+    assert len(module.criterion.labels) == 2
+    assert torch.equal(module.criterion.labels[0], batch["labels"])
+    assert torch.equal(module.criterion.labels[1], mixed_labels)
+    with torch.no_grad():
+        check_encoder_kd_step(module, mixed_images, mixed_images, mixed_labels, logs)

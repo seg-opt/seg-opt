@@ -207,14 +207,14 @@ class TeacherConfig:
             raise ValueError("teacher checkpoint_path cannot be empty")
 
 
-_FUNCTION_MATCHING_METHODS = ("vanilla_fm", "logit_feature", "sard")
+_FUNCTION_MATCHING_METHODS = ("vanilla_fm", "logit_feature", "sard", "encoder_kd")
 
 
 @dataclass(frozen=True)
 class DistillationConfig:
-    """Validated settings for vanilla (optionally FM), adaptive, SARD, and logit+feature KD."""
+    """Validated settings for vanilla (optionally FM), adaptive, SARD, logit+feature and encoder KD."""
 
-    method: Literal["vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"]
+    method: Literal["vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm", "encoder_kd"]
     teacher: TeacherConfig
     spatial_stride: int = 8
     vanilla_weight: float = 1.0
@@ -237,16 +237,21 @@ class DistillationConfig:
     feature_conv_depth: int = 4
     cap_num_heads: int = 8
     cap_softmax_scale: float = 5.0
+    encoder_projector: Literal["linear", "conv", "cap"] = "cap"
+    encoder_dfm: bool = True
+    encoder_dfm_beta: float = 0.6
     fm_target: Literal["teacher", "labels"] | None = None
     fm_min_zoom: float = 0.5
     fm_cutmix_probability: float = 1.0
     task_weight: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.method not in {"vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm"}:
+        if self.method not in {
+            "vanilla", "adaptive", "sard", "logit_feature", "vanilla_fm", "encoder_kd",
+        }:
             raise ValueError(
                 "distillation method must be 'vanilla', 'adaptive', 'sard', "
-                "'logit_feature' or 'vanilla_fm'"
+                "'logit_feature', 'vanilla_fm' or 'encoder_kd'"
             )
         if not self.task_weight >= 0:  # also rejects NaN
             raise ValueError("task_weight must be a non-negative number")
@@ -266,8 +271,13 @@ class DistillationConfig:
                 raise ValueError("fm_target must be 'teacher' or 'labels'")
             if self.fm_target == "teacher" and self.vanilla_weight == 0:
                 raise ValueError("vanilla_fm with fm_target 'teacher' requires vanilla_weight > 0")
-        if self.method in {"logit_feature", "sard"} and self.fm_target not in {None, "teacher"}:
-            raise ValueError("fm_target must be 'teacher' or null for logit_feature and sard")
+        if (
+            self.method in {"logit_feature", "sard", "encoder_kd"}
+            and self.fm_target not in {None, "teacher"}
+        ):
+            raise ValueError(
+                "fm_target must be 'teacher' or null for logit_feature, sard and encoder_kd"
+            )
         if self.method in _FUNCTION_MATCHING_METHODS and self.fm_target is not None:
             if not 0 < self.fm_min_zoom <= 1:
                 raise ValueError("fm_min_zoom must be in (0, 1]")
@@ -294,6 +304,19 @@ class DistillationConfig:
                 raise ValueError("feature_projector must be 'linear', 'conv' or 'cap'")
             if self.feature_loss not in {"cosine", "mse"}:
                 raise ValueError("feature_loss must be 'cosine' or 'mse'")
+        if self.method == "encoder_kd":
+            if min(self.feature_conv_depth, self.cap_num_heads, self.cap_softmax_scale) <= 0:
+                raise ValueError(
+                    "feature_conv_depth, cap_num_heads and cap_softmax_scale must be positive"
+                )
+            if not self.feature_weight > 0:
+                raise ValueError("encoder_kd requires feature_weight > 0")
+            if self.encoder_projector not in {"linear", "conv", "cap"}:
+                raise ValueError("encoder_projector must be 'linear', 'conv' or 'cap'")
+            if not isinstance(self.encoder_dfm, bool):
+                raise ValueError("encoder_dfm must be a boolean")
+            if not 0 <= self.encoder_dfm_beta <= 1:
+                raise ValueError("encoder_dfm_beta must be in [0, 1]")
         if self.adaptive_weight <= 0:
             raise ValueError("adaptive_weight must be positive")
         if self.adaptive_temperature <= 0:
@@ -518,6 +541,10 @@ _LOGIT_FEATURE_FIELDS = (
     "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
 )
 _FUNCTION_MATCHING_FIELDS = ("fm_target", "fm_min_zoom", "fm_cutmix_probability")
+_ENCODER_KD_FIELDS = ("encoder_projector", "encoder_dfm", "encoder_dfm_beta")
+_ENCODER_KD_SHARED_FIELDS = (
+    "feature_weight", "feature_conv_depth", "cap_num_heads", "cap_softmax_scale",
+)
 
 
 def resolved_config(config: BaselineConfig) -> dict[str, Any]:
@@ -527,6 +554,11 @@ def resolved_config(config: BaselineConfig) -> dict[str, Any]:
     # Keep resolved configs of the other methods identical to before logit_feature.
     if distillation is not None and distillation["method"] != "logit_feature":
         for key in _LOGIT_FEATURE_FIELDS:
+            if distillation["method"] != "encoder_kd" or key not in _ENCODER_KD_SHARED_FIELDS:
+                distillation.pop(key)
+    # And identical to before encoder_kd.
+    if distillation is not None and distillation["method"] != "encoder_kd":
+        for key in _ENCODER_KD_FIELDS:
             distillation.pop(key)
     # Likewise keep them identical to before function matching.
     if distillation is not None and (

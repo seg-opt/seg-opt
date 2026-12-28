@@ -725,3 +725,98 @@ def test_build_baseline_wires_task_weight(tmp_path, monkeypatch):
 
     assert build_baseline(config).module.task_weight == 0.0
     assert build_baseline(plain).module.task_weight == 1.0
+
+
+ENCODER_KD_FIELDS = {"encoder_projector", "encoder_dfm", "encoder_dfm_beta"}
+ENCODER_KD_OVERRIDES = (
+    "dataset=cityscapes", "teacher=cityscapes_dinov3_upernet", "student=segformer_b0",
+    "training.devices=2", "training.batch_size=8", "training.accumulate_grad_batches=1",
+)
+
+
+def test_encoder_kd_presets_round_trip(tmp_path):
+    plain = load_hydra_config(tmp_path, "method=encoder_kd", *ENCODER_KD_OVERRIDES)
+    config = load_hydra_config(tmp_path, "method=encoder_kd_fm", *ENCODER_KD_OVERRIDES)
+
+    settings = resolved_config(plain)["distillation"]
+    assert settings.items() >= {
+        "method": "encoder_kd", "spatial_stride": 8, "vanilla_weight": 1.0,
+        "vanilla_temperature": 1.0, "feature_weight": 1.0, "encoder_projector": "cap",
+        "encoder_dfm": True, "encoder_dfm_beta": 0.6, "feature_conv_depth": 4,
+        "cap_num_heads": 8, "cap_softmax_scale": 5.0,
+    }.items()
+    assert {"feature_spatial_stride", "feature_projector", "feature_loss"}.isdisjoint(settings)
+    assert FUNCTION_MATCHING_FIELDS.isdisjoint(settings)
+    assert resolved_config(config)["distillation"].items() >= {
+        "fm_target": "teacher", "fm_min_zoom": 0.5, "fm_cutmix_probability": 1.0,
+    }.items()
+    assert config.distillation == replace(
+        plain.distillation, teacher=config.distillation.teacher,
+        fm_target="teacher", fm_min_zoom=0.5, fm_cutmix_probability=1.0,
+    )
+    for name, item in (("plain", plain), ("fm", config)):
+        config_path = tmp_path / f"encoder_kd_{name}.yaml"
+        write_resolved_config(item, config_path)
+        assert load_config(config_path) == item
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["vanilla", "vanilla_fm", "sard", "sard_fm", "logit_feature", "logit_feature_fm"],
+)
+def test_existing_methods_do_not_serialize_encoder_kd_fields(method, tmp_path):
+    config = load_hydra_config(tmp_path, f"method={method}", *FM_FEATURE_OVERRIDES)
+    assert ENCODER_KD_FIELDS.isdisjoint(resolved_config(config)["distillation"])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"feature_weight": 0}, "feature_weight > 0"),
+        ({"feature_conv_depth": 0}, "must be positive"),
+        ({"cap_num_heads": 0}, "must be positive"),
+        ({"cap_softmax_scale": 0}, "must be positive"),
+        ({"encoder_projector": "mlp"}, "encoder_projector"),
+        ({"encoder_dfm": "yes"}, "encoder_dfm must be a boolean"),
+        ({"encoder_dfm_beta": 1.1}, "encoder_dfm_beta"),
+        ({"encoder_dfm_beta": -0.1}, "encoder_dfm_beta"),
+        ({"fm_target": "labels"}, "fm_target must be 'teacher' or null"),
+        ({"fm_target": "teacher", "fm_min_zoom": 0}, "fm_min_zoom"),
+    ],
+)
+def test_encoder_kd_config_validation(overrides, message):
+    teacher = TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt")
+    DistillationConfig(method="encoder_kd", teacher=teacher, vanilla_weight=0)
+    DistillationConfig(method="encoder_kd", teacher=teacher, encoder_dfm_beta=0)
+    with pytest.raises(ValueError, match=message):
+        DistillationConfig(method="encoder_kd", teacher=teacher, **overrides)
+
+
+def test_encoder_kd_rejects_models_without_encoder_taps():
+    config = DistillationConfig(
+        method="encoder_kd",
+        teacher=TeacherConfig(config_path="teacher.yaml", checkpoint_path="teacher.ckpt"),
+    )
+    with pytest.raises(ValueError, match="student that implements encoder_feature_taps"):
+        build_distillation_loss(
+            config, num_classes=4, ignore_index=255, student=nn.Conv2d(3, 4, 1),
+            teacher=nn.Conv2d(3, 4, 1), image_size=(64, 64),
+        )
+
+
+def test_build_baseline_wires_function_matching_into_encoder_kd(tmp_path, monkeypatch):
+    dataset = SimpleNamespace(split_manifest=None)
+    monkeypatch.setattr("src.baselines.load_datasets", lambda *a, **k: (dataset,) * 3)
+    monkeypatch.setattr("src.baselines.make_dataloaders", lambda *a, **k: (None,) * 3)
+    monkeypatch.setattr("src.baselines.load_model", lambda *a, **k: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.load_distillation_teacher", lambda c: nn.Conv2d(3, 4, 1))
+    monkeypatch.setattr("src.baselines.build_distillation_loss", lambda *a, **k: nn.Identity())
+
+    config = load_hydra_config(tmp_path, "method=encoder_kd_fm", *ENCODER_KD_OVERRIDES)
+    plain = load_hydra_config(tmp_path, "method=encoder_kd", *ENCODER_KD_OVERRIDES)
+
+    module = build_baseline(config).module
+    assert (module.fm_target, module.fm_min_zoom, module.fm_cutmix_probability) == (
+        "teacher", 0.5, 1.0,
+    )
+    assert build_baseline(plain).module.fm_target is None
